@@ -53,6 +53,10 @@ MUTANTS = [
     ('motionlab/passes.py', "p[1] = body.ankle[sd] + SWING_LIFT * H * np.sin(np.pi * u) ** 2", "p[1] = body.ankle[sd] + SWING_LIFT * H * np.sin(np.pi * u)",
      ['tests/test_combat_passes.py']),
     ('motionlab/passes.py', "'dir': ry(yaw_w) @ dir_at(t),", "'dir': ry(yaw_w) @ mx.norm(v0[sl['dir']]),", ['tests/test_combat_passes.py']),
+    ('motionlab/passes.py', "ax = lambda v: [v[0], -v[1], -v[2]]", "ax = lambda v: [v[0], v[1], v[2]]", ['tests/test_combat_passes.py']),
+    ('motionlab/motion.py', "if near and float((Rs @ Y) @ along) > 0.3:", "if False:", ['tests/test_combat_passes.py']),
+    ('motionlab/analyze.py', "dvec = wsock['R'][k] @ wsock['axis']", "dvec = hand[ds][k] - shl[ds][k]", ['tests/test_combat_passes.py']),
+    ('motionlab/analyze.py', "    if np.linalg.norm(f0) > 0.3:", "    if False:", ['tests/test_combat_passes.py']),
 ]
 
 caught = 0

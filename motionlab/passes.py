@@ -147,6 +147,31 @@ def load_spec(src):
     return res
 
 
+def mirror_spec(spec):
+    """The sheet mirrored left <-> right (x -> -x): a left-handed reference becomes a right-handed move. Kenshi draws a
+    held weapon on Bip01 Prop2, the RIGHT hand (F183): a sheet that swings with the left hand shows the sword in the
+    other hand in the base game. Positions flip x; turns are axial vectors, so a rotation vector (rx, ry, rz) becomes
+    (rx, -ry, -rz): pitch stays, yaw and roll change sign, an arc's plane normal flips the same way and keeps its sweep;
+    L and R swap everywhere (hands, feet, contacts, grips, the weapon hand). Mirroring twice gives the sheet back."""
+    sp = load_spec(spec); out = copy.deepcopy(sp)
+    fx = lambda v: [-v[0], v[1], v[2]]
+    ax = lambda v: [v[0], -v[1], -v[2]]
+    sw = {'L': 'R', 'R': 'L'}
+    for b, o in zip(sp['beats'], out['beats']):
+        o['pelvis'] = {'pos': fx(b['pelvis']['pos']), 'rot_deg': [b['pelvis']['rot_deg'][0], -b['pelvis']['rot_deg'][1], -b['pelvis']['rot_deg'][2]]}
+        o['chest_deg'] = ax(b['chest_deg']); o['head_deg'] = ax(b['head_deg'])
+        o['hand_rel'] = {sw[k]: fx(v) for k, v in b['hand_rel'].items()}
+        o['l_foot'], o['r_foot'] = fx(b['r_foot']), fx(b['l_foot'])
+        o['dir'] = fx(b['dir']); o['roll_deg'] = -b['roll_deg']
+        o['grip'] = {'1h_L': '1h_R', '1h_R': '1h_L'}.get(b['grip'], b['grip'])
+        if b.get('arc'):
+            o['arc'] = dict(b['arc'], plane_normal=ax(b['arc']['plane_normal']), hand=sw.get(b['arc'].get('hand')) if b['arc'].get('hand') else None)
+    out['stance_L'], out['stance_R'] = copy.deepcopy(sp['stance_R']), copy.deepcopy(sp['stance_L'])
+    out['weapon']['dom'] = sw[sp['weapon']['dom']]
+    out['name'] = (sp['name'] + '_mirrored')[:64]
+    return out
+
+
 # ------------------------------------------------------------------ pass 1: monotone cubics through the beats
 class VecTrack:
     """Vectors at times; between keys a Fritsch-Carlson monotone cubic per component (it never overshoots a key, so a
@@ -577,6 +602,11 @@ def synthesize(drv, spec, fps=30, smooth_iters=4, name=None):
                         'knee_floor_hits': drv.knee_floor_hits, 'body_floor_lifts': drv.body_floor_lifts,
                         'hand_releases': drv.hand_releases, 'clearance_pushes': pushes, 'arm_swivels': drv.arm_swivels}}
     tel.update({k: v for k, v in nums.items() if k != 'clearance_pushes'})
+    tel['warnings'] = []
+    if any(sp_.get('weapon', {}).get('dom') == 'L' for sp_ in specs):
+        tel['warnings'].append('left_hand_weapon: some beats hold the weapon in the LEFT hand; Kenshi draws a held weapon on '
+                               'Bip01 Prop2 (the right hand), so the base game shows the sword in the other hand. Mirror the '
+                               'sheet (passes.mirror_spec, --mirror) unless a mod attaches weapons to the left hand.')
     tel['arm_torso_note'] = 'arm_torso_min: smallest torso ellipse value along the arms (>= 1 = outside the body)'
     return clip, tel
 

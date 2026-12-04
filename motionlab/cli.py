@@ -99,7 +99,7 @@ def cmd_studio(a):
 
 def cmd_analyze(a):
     from . import analyze
-    try: analyze.main(a.ref, a.out, clip=a.clip, fps=a.fps)
+    try: analyze.main(a.ref, a.out, clip=a.clip, fps=a.fps, mirror=a.mirror)
     except (analyze.AnalyzeError, analyze.SpecError) as e: sys.exit('analyze: %s' % e)
 
 
@@ -110,7 +110,9 @@ def cmd_synthesize(a):
     rm = existing.rigmap_from_skeleton(m)
     if rm is None: sys.exit('unrecognised skeleton in %s' % a.model)
     drv = motion.Driver(motion.Rig(m.skeleton, rm))
-    try: clip, tel = passes.synthesize(drv, a.spec, fps=a.fps, smooth_iters=a.smooth_iters, name=a.name)
+    try:
+        spec = passes.mirror_spec(a.spec) if a.mirror else a.spec
+        clip, tel = passes.synthesize(drv, spec, fps=a.fps, smooth_iters=a.smooth_iters, name=a.name)
     except passes.SpecError as e: sys.exit('synthesize: %s' % e)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     sz = gltf.write_glb(a.out, m, [clip], tails=rm.get('tails'))
@@ -121,6 +123,7 @@ def cmd_synthesize(a):
           % (a.out, sz / 1024.0, tel['frames'], tel['length_s'], tel['hit_frames_s'], p1['pelvis_jerk'], p4['pelvis_jerk'],
              p1['max_hip_dv'], p4['max_hip_dv']))
     print('wrote', tp)
+    for w in tel.get('warnings', []): print('warning:', w)
     if a.gif:
         rc = gltf.read_clips(a.out); back = gltf.load_glb(a.out)
         bake.gif_from_clip(back, back.skeleton, rc[clip.name], float(clip.times[-1]), a.gif, fps=a.fps, label=clip.name)
@@ -192,6 +195,7 @@ def main(argv=None):
     an.add_argument('ref'); an.add_argument('-o', '--out', required=True)
     an.add_argument('--clip', help='clip name (a .skeleton holds many; default the first)')
     an.add_argument('--fps', type=float, default=60.0)
+    an.add_argument('--mirror', action='store_true', help='write the sheet mirrored left <-> right (a left-handed fighter -> right-handed)')
 
     sy = sub.add_parser('synthesize', help='make a combat move on a body from a .move.json (4-pass clean-room synthesis)')
     sy.add_argument('model'); sy.add_argument('--spec', required=True); sy.add_argument('-o', '--out', required=True)
@@ -199,6 +203,7 @@ def main(argv=None):
     sy.add_argument('--smooth-iters', type=int, default=4, dest='smooth_iters')
     sy.add_argument('--telemetry', help='telemetry JSON path (default <out>.telemetry.json)')
     sy.add_argument('--gif', help='optional preview GIF path')
+    sy.add_argument('--mirror', action='store_true', help='mirror the sheet left <-> right first (Kenshi draws weapons in the right hand)')
 
     a = ap.parse_args(argv)
     {'rig': cmd_rig, 'export': cmd_export, 'decimate': cmd_decimate, 'sequence': cmd_sequence,

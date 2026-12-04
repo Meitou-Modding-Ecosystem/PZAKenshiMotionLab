@@ -195,7 +195,10 @@ lefty = {'format': 'pza.move.spec', 'name': 'lefty', 'length_s': 1.2, 'weapon': 
                    {'t': 1.2, 'tag': 'end', 'grip': '1h_L', 'hand_rel': {'L': [0.1, 0.2, 0.3]}}]}
 clip, tel = passes.synthesize(drv, lefty)
 ok(all(sp['weapon']['dom'] == 'L' for sp in clip.frame_specs), 'a 1h_L sheet holds the weapon in the left hand')
-g = os.path.join(d, 'lefty.glb'); gltf.write_glb(g, m, [clip], tails=rm.get('tails'))
+import copy as _copy
+mocap = _copy.deepcopy(m)                         # a capture has no weapon bone: the sockets renamed away
+mocap.skeleton.names = [n_.replace('Prop', 'Aux') for n_ in mocap.skeleton.names]
+g = os.path.join(d, 'lefty.glb'); gltf.write_glb(g, mocap, [clip])
 gr = [b['grip'] for b in analyze.analyze(g)['beats']]
 ok('1h_L' in gr and '1h_R' not in gr, 'the sheet reader reads a left-handed swing as 1h_L (%s)' % gr)
 # impact frames masked on EVERY channel: smoothing leaves the whole hit pose as pass 1 made it
@@ -222,10 +225,14 @@ dfar = motion.Driver(motion.Rig(far.skeleton, existing.rigmap_from_skeleton(far)
 wl = dfar.weapon_rig['L']
 dn = mx.norm(np.array([0.2, 0.4, 1.0]))
 q, t, s, W = dfar.pose({'weapon': {'dom': 'L', 'grip': '1h', 'hand_pos': (0.15, 1.3, 0.35), 'dir': dn}})
-ok(dfar.rig.names[wl['sock']] == 'Bip01 L Hand' and dfar.rig.names[wl['prop']] == 'Bip01 Prop1'
+ok(dfar.rig.names[wl['sock']] == 'Bip01 L Hand' and not wl['held_item_socket']
    and float(np.degrees(np.arccos(np.clip(dfar.socket_axes('L', W)[0] @ dn, -1, 1)))) < 1.0
    and np.linalg.norm(dfar.socket_pos('L', W) - np.array([0.15, 1.3, 0.35])) < 0.02,
-   'a far Prop1 sets the blade direction, the left hand grips at its own bone')
+   "a Prop1 sitting at the other hand is not the left hand's socket: the hand holds with its own bone")
+# Kenshi's held-item convention on a Prop socket: blade along local +Y, edge along local +Z (F183)
+wr = drv.weapon_rig['R']
+ok(drv.rig.names[wr['sock']] == 'Bip01 Prop2' and np.allclose(wr['blade'], [0, 1, 0]) and np.allclose(wr['edge'], [0, 0, 1]),
+   'Prop2 holds the blade along its +Y with the edge along +Z')
 # arms stay out of the torso; nothing jolts away from the hits; feet never snap their heading
 for nm in ('overhead_slam', 'katana_combo_3hit'):
     sp, clip, tel = res[nm]
@@ -278,7 +285,7 @@ swap = {'format': 'pza.move.spec', 'name': 'swap', 'length_s': 2.4, 'weapon': {'
                   {'t': 1.6, 'grip': '1h_L', 'hand_rel': {'L': [-0.1, 0.4, 0.45], 'R': [-0.22, -0.05, 0.05]}},
                   {'t': 2.4, 'grip': '1h_L', 'hand_rel': {'L': [0.3, 0.1, 0.1]}}]}
 clip, tel = passes.synthesize(drv, swap)
-g = os.path.join(d, 'swap.glb'); gltf.write_glb(g, m, [clip], tails=rm.get('tails'))
+g = os.path.join(d, 'swap.glb'); gltf.write_glb(g, mocap, [clip])
 gr = [b['grip'] for b in analyze.analyze(g)['beats']]
 ok('1h_R' in gr and '1h_L' in gr and gr.index('1h_R') < len(gr) - 1 - gr[::-1].index('1h_L'), 'the sheet reader follows the weapon from the right hand to the left (%s)' % gr)
 # an arm reaching across the chest turns its elbow round the torso instead of through it
@@ -293,5 +300,47 @@ vy = np.diff(fy) * 30
 land = [int(round(a * 30)) for a, b in sp_k['stance_L'][1:]]
 worst_v = max(abs(float(vy[k - 1])) for k in land)
 ok(worst_v < 0.25, 'a stepping foot lands softly (vertical speed into the plant at most %.2f m/s)' % worst_v)
+# mirroring: twice gives the sheet back; a mirrored left-handed sheet swings with the right hand and lands its hits at
+# the mirrored places; synthesizing a left-handed sheet warns that Kenshi draws the weapon in the right hand
+mir2 = passes.mirror_spec(passes.mirror_spec(lefty))
+l0 = passes.load_spec(lefty)
+same = all(np.allclose(np.r_[a_['pelvis']['pos'], a_['pelvis']['rot_deg'], a_['hand_rel']['L'], a_['hand_rel']['R'], a_['dir'], a_['chest_deg']],
+                       np.r_[b_['pelvis']['pos'], b_['pelvis']['rot_deg'], b_['hand_rel']['L'], b_['hand_rel']['R'], b_['dir'], b_['chest_deg']]) and a_['grip'] == b_['grip']
+           for a_, b_ in zip(l0['beats'], mir2['beats']))
+ok(same and mir2['stance_L'] == l0['stance_L'], 'mirroring a sheet twice gives it back')
+cl, tl = passes.synthesize(drv, lefty)
+cr, tr = passes.synthesize(drv, passes.mirror_spec(lefty))
+k = tl['hit_frames'][0]
+pl = drv.socket_pos('L', cl.world[k]); pr = drv.socket_pos('R', cr.world[k])
+ok(any('left_hand_weapon' in w for w in tl['warnings']) and not tr['warnings'] and all(sp_['weapon']['dom'] == 'R' for sp_ in cr.frame_specs)
+   and abs(pl[0] + pr[0]) < 0.03 and abs(pl[1] - pr[1]) < 0.03 and abs(pl[2] - pr[2]) < 0.03,
+   'the mirrored left-handed swing hits with the right hand at the mirrored place (%s vs %s)' % (np.round(pl, 2), np.round(pr, 2)))
+# the whole mirrored swing (a turning body, an arc, a chest twist) is the left-handed one reflected, frame by frame
+twist = json.loads(json.dumps(lefty)); twist['name'] = 'twist'
+twist['beats'][1]['pelvis'] = {'pos': [0.05, 0.95, 0.1], 'rot_deg': [8, -35, 6]}; twist['beats'][1]['chest_deg'] = [5, -20, 4]
+cl, tl = passes.synthesize(drv, twist); cr, tr = passes.synthesize(drv, passes.mirror_spec(twist))
+worst = max(float(np.linalg.norm(drv.socket_pos('L', a_) * np.array([-1, 1, 1]) - drv.socket_pos('R', b_))) for a_, b_ in zip(cl.world, cr.world))
+ok(worst < 0.04, 'a mirrored turning swing is the reflection of the original in every frame (worst %.3f m)' % worst)
+
+# a clip WITH a weapon bone: the reader takes the blade from the bone (Kenshi: Prop2 +Y), the grip point from it, and
+# the weapon hand from where it sits, so a sheet read from it rebuilds the blade where the original had it
+sp_s = passes.load_spec(os.path.join(SPECS, 'overhead_slam.move.json')); c_s, t_s = passes.synthesize(drv, sp_s)
+g = os.path.join(d, 'with_prop.glb'); gltf.write_glb(g, m, [c_s], tails=rm.get('tails'))
+sh = analyze.analyze(g)
+c2, t2 = passes.synthesize(drv, sh)
+p2_ = drv.rig.b('Bip01 Prop2'); pel_ = drv.rig.b('Bip01')
+def tipr(Wf): R_ = Wf[p2_][:3, :3] / np.linalg.norm(Wf[p2_][:3, :3], axis=0); return Wf[p2_][:3, 3] + R_ @ np.array([0, 0.85, 0]) - Wf[pel_][:3, 3]
+nn_ = min(len(c_s.world), len(c2.world))
+dt_ = [float(np.linalg.norm(tipr(c_s.world[k]) - tipr(c2.world[k]))) for k in range(nn_)]
+ok(sh['source']['weapon_bone'] == 'Bip01 Prop2' and all(b['grip'] in ('1h_R', '2h') for b in sh['beats']) and float(np.median(dt_)) < 0.25,
+   'a clip with a weapon bone is read from the bone and rebuilt with the blade where it was (tip %.2f m median from the original)' % float(np.median(dt_)))
+# a clip that opens with the hips turned 40 degrees from the root (a combat stance): the sheet faces the ROOT's way and
+# keeps the turn in the pelvis, instead of turning the whole move (in game the character faces its root's way)
+c_t, t_t = passes.synthesize(drv, passes.load_spec(os.path.join(SPECS, 'overhead_slam.move.json')), smooth_iters=0)
+pb = drv.rig.b('Bip01 Pelvis'); qy = mx.q_axis_angle([0, 1, 0], np.radians(40))
+c_t.tracks[pb]['r'] = np.array([mx.q_mul(qy, r_) for r_ in c_t.tracks[pb]['r']])
+g = os.path.join(d, 'stance.glb'); gltf.write_glb(g, m, [c_t], tails=rm.get('tails'))
+y0 = analyze.analyze(g)['beats'][0]['pelvis']['rot_deg'][1]
+ok(abs(y0 - 40) < 6, 'a stance with the hips turned 40 deg from the root keeps that turn in the sheet (start yaw %.1f)' % y0)
 print('\n%d failed' % len(fails) if fails else '\nall passed')
 sys.exit(1 if fails else 0)

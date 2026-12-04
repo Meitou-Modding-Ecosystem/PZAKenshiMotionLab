@@ -316,7 +316,9 @@ def combat_contract(spec, info):
             'length_s': round(L, 4), 'hit_frames_s': hits,
             'hit_frames': [int(round(h * float(info.get('keys_per_s', 30.0)))) for h in hits],
             'relocates': bool(info.get('relocates', False)), 'travel_m': info.get('travel_m', [0.0, 0.0, 0.0]),
-            'weapon': {'hand': sp['weapon']['dom'], 'two_handed_at_hits': [b['grip'] == '2h' for b in sp['beats'] if b['tag'] == 'impact']}}
+            'weapon': {'hand': sp['weapon']['dom'], 'bone': 'Bip01 Prop2',
+                       'two_handed_at_hits': [b['grip'] == '2h' for b in sp['beats'] if b['tag'] == 'impact'],
+                       'left_hand_beats': sum(1 for b in sp['beats'] if b['grip'] == '1h_L')}}
 
 
 def main(argv=None):

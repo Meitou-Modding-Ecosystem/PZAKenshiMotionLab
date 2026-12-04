@@ -187,9 +187,12 @@ The sheet becomes a clip in four passes (`motionlab/passes.py`):
 4. smoothing in quaternion log-space and position space with hit frames masked out (every channel holds there, so
    the stop after a hit stays sharp), each round re-posed through the full solver, keeping the best round.
 
-Each beat's grip says which hand holds the weapon (`1h_R`, `1h_L`, or `2h` with the off-hand on the hilt). The arm's
-`Prop1` / `Prop2` socket sets the blade's orientation; it is also the grip point when it sits on the hand (Kenshi's own
-`Prop1` sits at the other hand, so the left hand grips with its own bone). The blade's edge is carried from frame to
+Each beat's grip says which hand holds the weapon (`1h_R`, `1h_L`, or `2h` with the off-hand on the hilt). Kenshi
+draws a held weapon on `Bip01 Prop2` (the right hand) along its local +Y, edge along +Z: the right hand holds through
+that socket the same way. Kenshi's `Prop1` hangs off the left hand but sits at, and moves with, the right hand, so the
+left hand holds with its own bone. Because the base game always draws the weapon in the right hand, a left-handed sheet
+shows the sword in the other hand: `--mirror` (on `analyze` and `synthesize`, or `passes.mirror_spec`) flips a sheet
+left to right, and synthesis warns when a sheet puts the weapon in the left hand. The blade's edge is carried from frame to
 frame, so it never flips as the blade passes vertical, and an overhead hand lifts the clavicle. `<out>.telemetry.json` says how it went: hit times, pelvis jerk before / after smoothing, how sharp the hits
 stop, the off-hand's distance from the hilt, the blade's closest pass to the body, planted-foot drift.
 
@@ -199,6 +202,12 @@ stop, the off-hand's distance from the hilt, the blade's closest pass to the bod
 ```bash
 python -m motionlab analyze reference.glb -o out/reference.move.json
 ```
+
+A clip that carries a weapon bone (Kenshi's own `Bip01 Prop2`, or a bone named weapon / sword / blade next to a hand)
+gives the sheet the real blade: its direction, its grip point and which hand holds it. The sheet faces the way the
+skeleton's root faces at the start, so a move that opens in a turned stance keeps that turn in the pelvis. Kenshi's own
+sword clips read and rebuild this way (for example its heavy swing: the rebuilt blade tip stays within about 0.2 m of
+the original's on median, from a sheet holding under 2% of the clip's numbers).
 
 It finds the beats (hand speed peaks, hard stops = impacts, the top of a windup, pelvis dips and rises, turns: a
 spin's yaw stays unwrapped past 360), the planted stretches, each beat's grip from how far apart the hands are, and the

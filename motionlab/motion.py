@@ -326,30 +326,35 @@ class Driver:
         self.weapon_rig = self._weapon_rig()
 
     def _weapon_rig(self):
-        """Per arm: clavicle, socket (Prop bone, else the hand itself) and the socket's BLADE and EDGE axes in its own
-        frame. Blade = the socket axis that points along the hand at rest (Kenshi's Prop1 / Prop2: local +Y, down the
-        hanging hand), edge = the remaining axis that points most forward at rest. Read from the bind pose, so a rig whose
-        sockets are turned differently still holds the blade along `dir`."""
+        """Per arm: clavicle, socket and the socket's BLADE and EDGE axes in its own frame.
+        Kenshi draws a held item on Bip01 Prop2 with no offset or turn, and its weapon meshes run along local +Y from the
+        grip (blade +Y, handle -Y) with the wide cross-section along local Z (F183, 2026-12-04): so a Prop that sits on
+        its own hand is the socket, blade +Y, edge +Z. A Prop away from its hand is not this hand's socket: Kenshi's
+        Prop1 hangs off the left hand but sits at, and is animated with, the RIGHT hand; that hand (and any hand without
+        a Prop) holds with its own bone, blade = its axis along the forearm -> hand line, edge = the remaining axis that
+        points most forward at rest."""
         r = self.rig; out = {}
         for e, ch in self.arms:
             hd = r.idx.get(e.get('hand'))
             if hd is None: continue
-            prop = r.idx.get(e.get('prop'), hd)
             reach = float(sum(r.length[b] for b in ch))
-            # the Prop socket always sets the weapon's ORIENTATION (Prop1 / Prop2 lie along dir); it is also the GRIP
-            # POINT unless it sits far from its own hand: Kenshi's Prop1 hangs off the LEFT hand but sits 36 cm away, at
-            # the RIGHT hand (male / female_skeleton, 2026-12-04), so that hand grips at its own bone
-            sock = prop if np.linalg.norm(r.Wrest[prop][:3, 3] - r.Wrest[hd][:3, 3]) <= PROP_NEAR * reach else hd
-            Rs = r.Wrest[prop][:3, :3] / np.linalg.norm(r.Wrest[prop][:3, :3], axis=0)
             fa = ch[-1]                                           # the arm's direction at the wrist (forearm -> hand):
             along = mx.norm(r.Wrest[hd][:3, 3] - r.Wrest[fa][:3, 3])   # Kenshi's hand bone points at its Prop, not
                                                                   # down the hand, so its own direction is no guide
-            axes = [np.eye(3)[i] * sg for i in range(3) for sg in (1.0, -1.0)]
-            blade = max(axes, key=lambda a: float((Rs @ a) @ along))
-            rest_ax = [a for a in axes if abs(a @ blade) < 0.5]
-            edge = max(rest_ax, key=lambda a: float((Rs @ a)[2]))
-            out[e['side']] = {'clav': r.idx.get(e.get('clavicle')), 'hand': hd, 'sock': sock, 'prop': prop, 'blade': blade, 'edge': edge,
-                              'reach': reach}
+            prop = r.idx.get(e.get('prop'))
+            near = prop is not None and np.linalg.norm(r.Wrest[prop][:3, 3] - r.Wrest[hd][:3, 3]) <= PROP_NEAR * reach
+            sock = prop if near else hd
+            Rs = r.Wrest[sock][:3, :3] / np.linalg.norm(r.Wrest[sock][:3, :3], axis=0)
+            Y, Z = np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0])
+            if near and float((Rs @ Y) @ along) > 0.3:           # the Kenshi held-item convention
+                blade, edge = Y, Z
+            else:
+                axes = [np.eye(3)[i] * sg for i in range(3) for sg in (1.0, -1.0)]
+                blade = max(axes, key=lambda a: float((Rs @ a) @ along))
+                rest_ax = [a for a in axes if abs(a @ blade) < 0.5]
+                edge = max(rest_ax, key=lambda a: float((Rs @ a)[2]))
+            out[e['side']] = {'clav': r.idx.get(e.get('clavicle')), 'hand': hd, 'sock': sock, 'prop': sock, 'blade': blade, 'edge': edge,
+                              'reach': reach, 'held_item_socket': bool(near)}
         return out
 
     def stride_for(self, crouch):

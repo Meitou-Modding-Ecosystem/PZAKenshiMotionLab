@@ -16,7 +16,7 @@ import numpy as np
 from . import mathx as mx
 from .passes import FORMAT, load_spec, SpecError
 
-from .reference import RIGS, match_rig
+from .reference import RIGS, match_rig, _bare
 NEED = ('hips', 'l_thigh', 'r_thigh', 'l_foot', 'r_foot', 'l_hand', 'r_hand', 'head')
 GRIP_2H = 0.22                     # hands closer than this (x pelvis height) hold one hilt
 IMPACT_DECEL = 15.0                # pelvis heights / s^2: the least deceleration an impact has
@@ -39,9 +39,19 @@ def match_roles(names):
 
 
 # ------------------------------------------------------------------ reading a clip
-def load_clip(path, clip=None, fps=60):
+WEAPON_BONES = ('prop2', 'weapon', 'sword', 'blade', 'katana', 'prop', 'prop1')   # names of held-weapon bones, best first
+
+
+def _weapon_rank(bare):
+    for i, w in enumerate(WEAPON_BONES):
+        if bare == 'bip01 ' + w or bare.endswith(w) or ('weapon' in bare and w == 'weapon'): return i
+    return None
+
+
+def load_clip(path, clip=None, fps=60, rotations=False):
     """(bone names, world positions (frames, bones, 3), times) of a skeleton clip: a .glb (first clip, or `clip`) or
-    a Kenshi / Ogre .skeleton (its clip `clip`, or the first)."""
+    a Kenshi / Ogre .skeleton (its clip `clip`, or the first). rotations=True adds a 4th value: {bone index: world
+    rotations (frames, 3, 3)} for the bones named like a held weapon (Kenshi's Bip01 Prop2, 'weapon', 'sword' ...)."""
     fps = float(fps)
     if not 10 <= fps <= 240: raise AnalyzeError('fps: 10..240')
     if path.lower().endswith('.skeleton'):
@@ -69,8 +79,20 @@ def load_clip(path, clip=None, fps=60):
     n = int(round(L * fps)) + 1
     if n > MAX_FRAMES: raise AnalyzeError('too many frames')
     ts = np.linspace(0.0, L, n)
-    P = np.array([sample(t)[:, :3, 3] for t in ts])
+    wb = [i for i, nm in enumerate(sk.names) if _weapon_rank(_bare(nm)) is not None]
+    P, ROT = [], {i: [] for i in wb}
+    root = next(i for i, p in enumerate(sk.parents) if p < 0)
+    Rr0 = sk.world_rest()[root][:3, :3]; Rr0 = Rr0 / np.maximum(np.linalg.norm(Rr0, axis=0), 1e-12)
+    for t in ts:
+        Wt = sample(t); P.append(Wt[:, :3, 3])
+        if t == ts[0]: Rt0 = Wt[root][:3, :3] / np.maximum(np.linalg.norm(Wt[root][:3, :3], axis=0), 1e-12)
+        for i in wb: ROT[i].append(Wt[i][:3, :3] / np.maximum(np.linalg.norm(Wt[i][:3, :3], axis=0), 1e-12))
+    P = np.array(P)
     if not np.all(np.isfinite(P)) or float(np.max(np.abs(P))) > 1e4: raise AnalyzeError('the clip has broken positions')
+    if rotations:
+        out = {i: np.array(v) for i, v in ROT.items()}
+        out['root_turn'] = Rt0 @ Rr0.T                       # the root's turn from rest at the first frame (facing)
+        return list(sk.names), P, ts, out
     return list(sk.names), P, ts
 
 
@@ -120,7 +142,7 @@ def _intervals(mask, ts, min_len=0.1, gap=0.08):
 # ------------------------------------------------------------------ the sheet
 def analyze(path, clip=None, fps=60, max_beats=12, min_beats=6, name=None, noise=None):
     """Read a reference clip and return its .move.json sheet (a dict, checked by passes.load_spec)."""
-    names, P, ts = load_clip(path, clip, fps)
+    names, P, ts, ROT = load_clip(path, clip, fps, rotations=True)
     fam, R = match_roles(names)
     fps = float(fps); n = len(ts); L = float(ts[-1])
     sig = noise if noise is not None else 1.5                      # frames; ~25 ms at 60 fps
@@ -138,7 +160,14 @@ def analyze(path, clip=None, fps=60, max_beats=12, min_beats=6, name=None, noise
     H0 = float(hips[0, 1] - ground)
     if H0 <= 1e-3: raise AnalyzeError('the pelvis starts on the ground: no standing height to measure from')
     # the start frame: origin under the pelvis, x = left, y = up, z = forward
-    B = _frame(lt[0] - rt[0], up_w); org = np.array([hips[0, 0], ground, hips[0, 2]])
+    # facing at the start: the ROOT's turn from rest (rest faces +Z), so a clip that opens in a stance with the hips
+    # turned keeps that turn in the pelvis angles instead of turning the whole move (the character faces its root's way
+    # in game); a root with no usable facing falls back to the hips' left-right line
+    f0 = ROT['root_turn'] @ np.array([0.0, 0.0, 1.0]); f0[1] = 0.0
+    if np.linalg.norm(f0) > 0.3:
+        f0 = f0 / np.linalg.norm(f0); B = _frame(np.cross(up_w, f0), up_w)
+    else: B = _frame(lt[0] - rt[0], up_w)
+    org = np.array([hips[0, 0], ground, hips[0, 2]])
     def body(p): return (np.asarray(p) - org) @ B / H0              # world -> sheet units (rows)
     # pelvis frame per frame, its turn against the start (yaw unwrapped, then pitch / roll)
     Fp = np.array([_frame(lt[k] - rt[k], chest[k] - hips[k]) for k in range(n)])
@@ -170,6 +199,23 @@ def analyze(path, clip=None, fps=60, max_beats=12, min_beats=6, name=None, noise
     # in 0.08 s; a windup slowing into the top of its swing loses speed too, but gently (score ~8 vs >= 17 for a hit)
     plen = {s: float(np.sum(np.linalg.norm(np.diff(hand[s], axis=0), axis=1))) for s in 'lr'}
     dom = 'R' if plen['r'] >= plen['l'] else 'L'
+    # a held-weapon bone (Kenshi's Bip01 Prop2, or one named weapon / sword / blade) that stays near a hand: the weapon
+    # is in THAT hand, its grip point is the bone, and the blade runs along the bone (Kenshi: local +Y, F183); mocap
+    # with no weapon bone falls back to the hands
+    wsock = None
+    for i in sorted((i for i in ROT if isinstance(i, int)), key=lambda i: (_weapon_rank(_bare(names[i])), i)):
+        sp_ = _smooth(P[:, i], sig); dl = {sd: float(np.median(np.linalg.norm(sp_ - hand[sd], axis=1))) for sd in 'lr'}
+        sd = min(dl, key=dl.get)
+        if dl[sd] < 0.25 * H0:
+            Rw = ROT[i]
+            if fam == 'kenshi': ax = np.array([0.0, 1.0, 0.0])
+            else:                                                     # the bone axis that points along the forearm
+                e_ = elbow[sd] if elbow[sd] is not None else shl[sd]
+                fa = mx.norm(hand[sd] - e_)
+                axes = [np.eye(3)[j] * g_ for j in range(3) for g_ in (1.0, -1.0)]
+                ax = max(axes, key=lambda a: float(np.mean(np.einsum('kij,j,ki->k', Rw, a, fa))))
+            wsock = {'side': sd.upper(), 'pos': sp_, 'R': Rw, 'axis': ax, 'bone': names[i]}
+            dom = sd.upper(); break
     av = hsp[dom.lower()]
     decel = -np.gradient(av, ts)
     wb, wa = max(1, int(round(0.07 * fps))), max(1, int(round(0.08 * fps)))
@@ -232,13 +278,16 @@ def analyze(path, clip=None, fps=60, max_beats=12, min_beats=6, name=None, noise
         # the hand that is working (faster over +-0.25 s). The hand only changes when the other one is clearly busier
         # (1.5x), so a still moment does not flip it
         if hd < GRIP_2H: grip = '2h'
+        elif wsock is not None: grip = '1h_' + wsock['side']          # the weapon bone says which hand
         else:
             w = slice(max(0, k - int(0.25 * fps)), min(n, k + int(0.25 * fps) + 1))
             act_s = {sd: float(hsp[sd.lower()][w].mean()) for sd in 'LR'}
             o = 'L' if hand_side == 'R' else 'R'
             if act_s[o] > 1.5 * act_s[hand_side] + 1e-6: hand_side = o
             grip = '1h_' + hand_side
-        if grip == '2h':
+        if wsock is not None:
+            dvec = wsock['R'][k] @ wsock['axis']                      # the real blade
+        elif grip == '2h':
             dvec = hand[ds][k] - hand[os_][k]
         else:
             e = elbow[ds]; dvec = hand[ds][k] - (e[k] if e is not None else shl[ds][k])
@@ -249,7 +298,7 @@ def analyze(path, clip=None, fps=60, max_beats=12, min_beats=6, name=None, noise
              'pelvis': {'pos': [round(float(x), 4) for x in body(hips[k])], 'rot_deg': [round(float(pitch[k]), 2), round(float(yaw[k]), 2), round(float(roll[k]), 2)]},
              'chest_deg': [round(float(x), 2) for x in _rotvec_deg(chest_rel)],
              'head_deg': [round(float(x), 2) for x in _rotvec_deg(head_rel)],
-             'hand_rel': {'L': rel(hand['l']), 'R': rel(hand['r'])},
+             'hand_rel': {sd.upper(): rel(wsock['pos'] if (wsock is not None and wsock['side'] == sd.upper()) else hand[sd]) for sd in 'lr'},
              'l_foot': [round(float(x), 4) for x in body(foot['l'][k])], 'r_foot': [round(float(x), 4) for x in body(foot['r'][k])],
              'dir': [round(float(x), 4) for x in mx.norm(dvec)]}
         b['pelvis']['pos'][1] = round(float(py[k]), 4)
@@ -263,7 +312,8 @@ def analyze(path, clip=None, fps=60, max_beats=12, min_beats=6, name=None, noise
     ank = [float(foot[s][k, 1] - ground) / H0 for s in 'lr' for a, b_ in stance[s] for k in [int(round(0.5 * (a + b_) * fps))]]
     sheet = {'format': FORMAT, 'version': 1, 'name': name or os.path.splitext(os.path.basename(path))[0][:64],
              'note': 'Read by the Motion Lab: beats, contacts and arcs only (no frame curves).',
-             'source': {'rig': fam, 'fps': fps, 'frames': n, 'file': os.path.basename(path)},
+             'source': {'rig': fam, 'fps': fps, 'frames': n, 'file': os.path.basename(path),
+                        'weapon_bone': wsock['bone'] if wsock is not None else None},
              'length_s': round(L, 4), 'ankle_height': round(float(np.median(ank)) if ank else 0.09, 4),
              'weapon': {'dom': dom, 'blade_len': 0.85, 'grip_sep': 0.1},
              'stance_L': stance['l'], 'stance_R': stance['r'], 'beats': beats}
@@ -337,8 +387,13 @@ def audit(sheet, reference=None, synth_world=None, synth_names=None, clip=None, 
     return rep
 
 
-def main(path, out, clip=None, fps=60, log=print):
+def main(path, out, clip=None, fps=60, log=print, mirror=False):
     sheet = analyze(path, clip=clip, fps=fps)
+    if mirror:
+        from .passes import mirror_spec
+        sheet = mirror_spec(sheet)
+    if any(b['grip'] == '1h_L' for b in sheet['beats']):
+        log('note: the weapon is in the LEFT hand at some beats; Kenshi draws held weapons in the right hand (use --mirror)')
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     with open(out, 'w', encoding='utf-8') as f: json.dump(sheet, f, indent=1)
     log('wrote %s (%s rig, %.2f s, %d beats, %d impacts)' % (out, sheet['source']['rig'], sheet['length_s'], len(sheet['beats']),

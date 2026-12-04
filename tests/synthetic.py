@@ -142,7 +142,16 @@ def make_biped(tpose=False, toe_r=0.15, toe_l=0.15, props=False):
             J['Bip01 %s Finger0' % sd] = ('Bip01 %s Hand' % sd, (hx + 0.6 * (tx - hx), hy + 0.6 * (ty - hy), hz + 0.6 * (tz - hz)))
             ends['Bip01 %s Finger0' % sd] = (tx, ty, tz)
             J['Bip01 %s' % pn] = ('Bip01 %s Hand' % sd, (hx + 0.5 * (tx - hx) - sg * 0.02, hy + 0.5 * (ty - hy), hz + 0.5 * (tz - hz)))
-    return _stick(J, ends, 'test_biped')
+    m = _stick(J, ends, 'test_biped')
+    if props:                                    # turned like Kenshi's Prop2 at rest: local +Y down the hanging hand
+        from motionlab import mathx as mx
+        sk = m.skeleton; W = sk.world_rest()
+        for pn in ('Prop1', 'Prop2'):
+            i = sk.index('Bip01 %s' % pn); par = sk.parents[i]
+            Rw = np.column_stack([[0, 0, -1.0], [0, -1.0, 0], [-1.0, 0, 0]])         # columns: its x, y, z in world
+            Rp = W[par][:3, :3] / np.linalg.norm(W[par][:3, :3], axis=0)
+            sk.rest_q[i] = mx.m3_to_q(Rp.T @ Rw)
+    return m
 
 
 def _stick(J, ends, name):
