@@ -66,8 +66,14 @@ def _bip01_map(model):
                                'foot': names[h], 'tip': [float(x) for x in pos(h)], 'parent': names[sk.parents[a]],
                                'lifted': False, 'bend': [0.0, 0.0, -1.0]})           # elbows point back
         else:
-            rm['arms'].append({'name': 'arm_%s' % side.upper(), 'side': side.upper(), 'bones': [names[a], names[fa]],
-                               'hand': names[h]})
+            arm = {'name': 'arm_%s' % side.upper(), 'side': side.upper(), 'bones': [names[a], names[fa]], 'hand': names[h]}
+            cl = find.get('%s clavicle' % side)                   # the shoulder lifts here for overhead strikes
+            if cl is not None and sk.parents[a] == cl: arm['clavicle'] = names[cl]
+            # held-item sockets (Bip01 Prop1 / Prop2): matched by PARENT, not by number. Kenshi's own skeletons hang
+            # Prop1 under the LEFT hand and Prop2 under the RIGHT hand (male_skeleton, 2026-12-04)
+            props = [c for c in sk.children(h) if re.match(r'^Bip\d+\s*Prop\d*$', names[c], re.I)]
+            if props: arm['prop'] = names[props[0]]
+            rm['arms'].append(arm)
     rm['plan'] = 'quadruped' if quad else 'biped'
     if 'tail' in find: rm['spine'] = [names[i] for i in _chain_from(sk, find['tail'])]
     jaw = find.get('jaw')

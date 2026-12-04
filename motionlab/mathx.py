@@ -86,3 +86,19 @@ def decompose(m):
 
 def q_to_wxyz(q): return (float(q[3]), float(q[0]), float(q[1]), float(q[2]))
 def q_from_wxyz(q): return np.array([q[1], q[2], q[3], q[0]], float)
+
+
+def q_log(q):
+    """Rotation vector (axis * angle, radians) of a unit quaternion; the short way round (w >= 0)."""
+    q = np.asarray(q, float); q = q / max(np.linalg.norm(q), 1e-12)
+    if q[3] < 0: q = -q
+    v = q[:3]; s = float(np.linalg.norm(v))
+    if s < 1e-12: return np.zeros(3)
+    return v / s * (2.0 * np.arctan2(s, q[3]))
+
+
+def q_exp(v):
+    """Unit quaternion of a rotation vector (radians): the inverse of q_log."""
+    v = np.asarray(v, float); a = float(np.linalg.norm(v))
+    if a < 1e-12: return q_identity()
+    return np.concatenate([v / a * np.sin(a / 2.0), [np.cos(a / 2.0)]])

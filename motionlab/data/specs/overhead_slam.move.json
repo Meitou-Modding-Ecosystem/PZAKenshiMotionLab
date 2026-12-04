@@ -1,0 +1,30 @@
+{
+ "format": "pza.move.spec", "version": 1, "name": "overhead_slam",
+ "note": "Starter sheet, written by hand: one-handed carry, two-handed overhead windup, heavy forward lunge into a downward slam, pull up to a two-handed middle guard. Units: pelvis heights and degrees; x = left, y = up, z = forward at the start.",
+ "length_s": 2.2,
+ "ankle_height": 0.09,
+ "weapon": {"dom": "R", "blade_len": 0.85, "grip_sep": 0.1},
+ "stance_L": [[0.0, 0.5], [0.82, 2.2]],
+ "stance_R": [[0.0, 2.2]],
+ "beats": [
+  {"t": 0.0, "tag": "start", "grip": "1h_R",
+   "pelvis": {"pos": [0, 0.98, 0], "rot_deg": [0, 0, 0]}, "chest_deg": [0, 0, 0], "head_deg": [0, 0, 0],
+   "hand_rel": {"R": [-0.2, -0.02, 0.14], "L": [0.21, -0.06, 0.02]}, "dir": [0, -0.25, 1], "roll_deg": 0,
+   "l_foot": [0.1, 0.09, 0], "r_foot": [-0.1, 0.09, 0]},
+  {"t": 0.5, "tag": "windup", "grip": "2h",
+   "pelvis": {"pos": [0, 0.95, -0.04], "rot_deg": [-6, -14, 0]}, "chest_deg": [-12, -10, 0], "head_deg": [8, 0, 0],
+   "hand_rel": {"R": [-0.05, 0.92, 0.02], "L": [0.02, 0.83, 0.02]}, "dir": [0, 0.5, -1]},
+  {"t": 0.95, "tag": "impact", "ease": "fall", "grip": "2h",
+   "pelvis": {"pos": [0, 0.8, 0.32], "rot_deg": [24, 0, 0]}, "chest_deg": [18, 4, 0], "head_deg": [-10, 0, 0],
+   "hand_rel": {"R": [-0.03, 0.14, 0.46], "L": [0.0, 0.18, 0.38]}, "dir": [0, -0.6, 1],
+   "l_foot": [0.12, 0.09, 0.55],
+   "arc": {"plane_normal": [1, 0, 0], "sweep_deg": 150}},
+  {"t": 1.25, "tag": "hold", "ease": "lin",
+   "pelvis": {"pos": [0, 0.79, 0.33], "rot_deg": [25, 0, 0]},
+   "hand_rel": {"R": [-0.03, 0.12, 0.47], "L": [0.0, 0.16, 0.39]}, "dir": [0, -0.62, 1]},
+  {"t": 1.8, "tag": "guard", "grip": "2h",
+   "pelvis": {"pos": [0, 0.92, 0.3], "rot_deg": [6, 0, 0]}, "chest_deg": [4, 0, 0], "head_deg": [0, 0, 0],
+   "hand_rel": {"R": [-0.04, 0.3, 0.32], "L": [0.0, 0.26, 0.26]}, "dir": [0, 0.6, 0.8]},
+  {"t": 2.2, "tag": "end"}
+ ]
+}

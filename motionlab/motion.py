@@ -14,6 +14,12 @@ ARM_HANG_MAX_DEG = 30.0        # people: an upper arm resting further than this 
 FOOT_ROLL_MIN = 0.02           # feet roll when a toe sits this far (x height) ahead of its ankle, on ANY foot of the body
 
 
+CLAV_LIFT_MAX_DEG = 24.0       # a held weapon over the head lifts the clavicle up to this much (the shoulder shrug)
+PROP_NEAR = 0.15               # a Prop socket counts as the grip only within this x arm length of its hand
+ELBOW_WEAPON = (0.35, -0.6, -0.7)   # where an elbow points while holding a weapon: out, down, back (body frame, side +x)
+q_log, q_exp = mx.q_log, mx.q_exp
+
+
 def smoothstep(x):
     x = np.clip(x, 0.0, 1.0); return x * x * (3 - 2 * x)
 
@@ -313,6 +319,33 @@ class Driver:
         for c in np.linspace(self.crouch, 0.25 * H_, 16):
             self.run_crouch = float(c)
             if self.stride_for(c) >= 0.8 * self.reach: break
+        self.weapon_rig = self._weapon_rig()
+
+    def _weapon_rig(self):
+        """Per arm: clavicle, socket (Prop bone, else the hand itself) and the socket's BLADE and EDGE axes in its own
+        frame. Blade = the socket axis that points along the hand at rest (Kenshi's Prop1 / Prop2: local +Y, down the
+        hanging hand), edge = the remaining axis that points most forward at rest. Read from the bind pose, so a rig whose
+        sockets are turned differently still holds the blade along `dir`."""
+        r = self.rig; out = {}
+        for e, ch in self.arms:
+            hd = r.idx.get(e.get('hand'))
+            if hd is None: continue
+            sock = r.idx.get(e.get('prop'), hd)
+            reach = float(sum(r.length[b] for b in ch))
+            # a socket far from its own hand is not a grip: Kenshi's Prop1 hangs off the LEFT hand but sits 36 cm away,
+            # at the RIGHT hand (male / female_skeleton, 2026-12-04); such a hand holds with its own bone
+            if np.linalg.norm(r.Wrest[sock][:3, 3] - r.Wrest[hd][:3, 3]) > PROP_NEAR * reach: sock = hd
+            Rs = r.Wrest[sock][:3, :3] / np.linalg.norm(r.Wrest[sock][:3, :3], axis=0)
+            fa = ch[-1]                                           # the arm's direction at the wrist (forearm -> hand):
+            along = mx.norm(r.Wrest[hd][:3, 3] - r.Wrest[fa][:3, 3])   # Kenshi's hand bone points at its Prop, not
+                                                                  # down the hand, so its own direction is no guide
+            axes = [np.eye(3)[i] * sg for i in range(3) for sg in (1.0, -1.0)]
+            blade = max(axes, key=lambda a: float((Rs @ a) @ along))
+            rest_ax = [a for a in axes if abs(a @ blade) < 0.5]
+            edge = max(rest_ax, key=lambda a: float((Rs @ a)[2]))
+            out[e['side']] = {'clav': r.idx.get(e.get('clavicle')), 'hand': hd, 'sock': sock, 'blade': blade, 'edge': edge,
+                              'reach': reach}
+        return out
 
     def stride_for(self, crouch):
         """Longest stride every planted leg can take with the body lowered by `crouch` (stance speed must be the
@@ -374,11 +407,16 @@ class Driver:
     def reset(self):
         self.springs = {}; self.knee_floor_hits = 0; self.hand_releases = 0; self.body_floor_lifts = 0; self.swing_caps = 0; self.knee_floor_lifts = 0
         self.hip_caps = 0
+        self.clav_lifts = 0; self.weapon_reach_clamps = 0; self.grip_miss_m = 0.0     # weapon rule counters
 
     def _placed_arms(self, spec, W):
         """Sides whose hand the arm solver will place this frame: a reference clip's hands, and hands put down that
         are within reach of their shoulder (a hand out of reach lets go and keeps its swing pose)."""
         out = set(spec.get('hands_rel', {}))
+        wp = spec.get('weapon')
+        if wp:                                                    # hands on a weapon: its own solver places them
+            dom = wp.get('dom', 'R'); out.add(dom)
+            if _grip_w(wp) > 0: out.add('L' if dom == 'R' else 'R')
         want = dict(spec.get('hands', {})); want.update({k: None for k in spec.get('hands_down', {})})
         for e, ch in self.arms:
             if e['side'] not in want or len(ch) < 2: continue
@@ -594,7 +632,112 @@ class Driver:
                 bend = mx.norm((1 - w) * bend + w * side)
             pts = leg_ik(pts0, np.asarray(tgt, float), self.up, bend=bend)
             r.aim_chain(ch, pts, q, t, s, W)
+        if spec.get('weapon') and self.weapon_rig: self._solve_weapon(spec['weapon'], spec, q, t, s, W)
         return q, t, s, W
+
+    # ---------------------------------------------------------------- weapons
+    def socket_pos(self, side, W):
+        """Where the weapon sits in that hand: the Prop socket, else the hand bone's head."""
+        return W[self.weapon_rig[side]['sock']][:3, 3].copy()
+
+    def socket_axes(self, side, W):
+        """(blade, edge) world directions of that hand's socket."""
+        wr = self.weapon_rig[side]; R = W[wr['sock']][:3, :3] / np.linalg.norm(W[wr['sock']][:3, :3], axis=0)
+        return R @ wr['blade'], R @ wr['edge']
+
+    def _solve_weapon(self, wp, spec, q, t, s, W):
+        """A held weapon. wp: dom ('R' / 'L'), grip ('1h' / '2h', or grip_w 0..1 for a hand on its way onto the hilt),
+        hand_pos (world, where the dominant socket goes), dir (world, along the blade), roll_deg (about the blade),
+        grip_sep (m, socket to socket along the hilt).
+          (a) a hand above its shoulder lifts the clavicle (overhead strikes keep a shoulder instead of folding it);
+          (b) the dominant arm reaches hand_pos and the hand turns so the socket's blade axis lies along dir;
+          (c) 2H: the off-hand goes onto the hilt at grip - grip_sep * dir, holding the same blade direction.
+        Targets out of reach are pulled in along the line from the shoulder (counted), never stretched."""
+        dom = wp.get('dom', 'R'); off = 'L' if dom == 'R' else 'R'
+        if dom not in self.weapon_rig: return
+        d = mx.norm(np.asarray(wp.get('dir', (0.0, 0.0, 1.0)), float))
+        if not np.all(np.isfinite(d)) or np.linalg.norm(d) < 0.5: d = np.array([0.0, 0.0, 1.0])
+        hp = np.asarray(wp['hand_pos'], float)
+        sep = float(wp.get('grip_sep', 0.1)); gw = _grip_w(wp); roll = float(wp.get('roll_deg', 0.0))
+        two = gw > 0 and off in self.weapon_rig
+        hp1 = self._weapon_reach(dom, None, hp, d, sep, W)
+        if two:                                                   # the off-hand's reach counts as much as it is on the
+            hp2 = self._weapon_reach(dom, off, hp1, d, sep, W)    # hilt: no jump when a 1H swing becomes a 2H one
+            hp1 = hp1 + (hp2 - hp1) * gw
+        hp = hp1
+        self._arm_to(dom, hp, d, roll, spec, q, t, s, W)
+        if not two: return
+        grip = self.socket_pos(dom, W)
+        hilt = grip - sep * d
+        free = self.socket_pos(off, W)
+        self._arm_to(off, free + (hilt - free) * gw, d if gw >= 0.5 else None, roll, spec, q, t, s, W)
+        if gw >= 0.999:
+            self.grip_miss_m = max(self.grip_miss_m, float(np.linalg.norm(self.socket_pos(off, W) - hilt)))
+
+    def _weapon_reach(self, dom, off, hp, d, sep, W, slack=0.96):
+        """hand_pos pulled toward the shoulder(s) until the dominant hand (and the off-hand on the hilt) can reach."""
+        arms = {e['side']: ch for e, ch in self.arms}
+        sh = {sd: W[arms[sd][0]][:3, 3] for sd in ([dom] + ([off] if off else []))}
+        def fits(p):
+            if np.linalg.norm(p - sh[dom]) > slack * self.weapon_rig[dom]['reach']: return False
+            return off is None or np.linalg.norm(p - sep * d - sh[off]) <= slack * self.weapon_rig[off]['reach']
+        if fits(hp): return hp
+        centre = sh[dom] if off is None else 0.5 * (sh[dom] + sh[off] + sep * d)
+        lo_, hi_ = 0.0, 1.0
+        for _ in range(30):
+            mid = 0.5 * (lo_ + hi_)
+            if fits(centre + (hp - centre) * mid): lo_ = mid
+            else: hi_ = mid
+        self.weapon_reach_clamps += 1
+        return centre + (hp - centre) * lo_
+
+    def _arm_to(self, side, target, d, roll, spec, q, t, s, W):
+        r = self.rig; wr = self.weapon_rig[side]
+        e, ch = next((e, ch) for e, ch in self.arms if e['side'] == side)
+        sg = 1.0 if side == 'L' else -1.0
+        turn = spec.get('root_rot')
+        if wr['clav'] is not None:                                # (a) the shoulder comes up with an overhead hand
+            sh = W[ch[0]][:3, 3]; cl = W[wr['clav']][:3, 3]
+            over = (float(target[1]) - float(sh[1])) / max(wr['reach'], 1e-6)
+            cd_ = sh - cl; ax = np.cross(cd_, self.up)
+            if over > 0 and np.linalg.norm(ax) > 1e-6:
+                ang = np.radians(CLAV_LIFT_MAX_DEG) * min(1.0, over / 0.8)
+                Rc = W[wr['clav']][:3, :3] / np.linalg.norm(W[wr['clav']][:3, :3], axis=0)
+                r.set_world_rot(wr['clav'], mx.norm(mx.q_mul(mx.q_axis_angle(ax, ang), mx.m3_to_q(Rc))), q, t, s, W)
+                self.clav_lifts += 1
+        bend = mx.norm(np.array([sg * ELBOW_WEAPON[0], ELBOW_WEAPON[1], ELBOW_WEAPON[2]]))
+        if turn is not None: bend = mx.q_rotate(turn, bend)
+        for _ in range(2):                                        # (b) reach, then turn the hand; the socket sits a
+            pts0 = r.chain_points(ch, W)                          # little off the hand, so once more with its offset
+            offv = self.socket_pos(side, W) - W[wr['hand']][:3, 3]
+            goal = np.asarray(target, float) - offv
+            v = goal - pts0[0]; n = float(np.linalg.norm(v))
+            if n > 0.99 * wr['reach']: goal = pts0[0] + v / n * 0.99 * wr['reach']
+            r.aim_chain(ch, leg_ik(pts0, goal, self.up, bend=bend), q, t, s, W)
+            if d is not None: self._orient_socket(side, d, roll, turn, q, t, s, W)
+
+    def _orient_socket(self, side, d, roll, turn, q, t, s, W):
+        """Turn the hand so its socket's blade axis lies along d and the edge axis faces the body's up (or forward when
+        the blade is vertical), rolled by roll degrees about the blade: one answer per (d, roll), never path-dependent."""
+        r = self.rig; wr = self.weapon_rig[side]
+        up = mx.q_rotate(turn, self.up) if turn is not None else self.up
+        fwd = mx.q_rotate(turn, [0.0, 0.0, 1.0]) if turn is not None else np.array([0.0, 0.0, 1.0])
+        ref = up - d * (up @ d)
+        if np.linalg.norm(ref) < 0.2: ref = fwd - d * (fwd @ d)
+        ref = mx.norm(ref)
+        if abs(roll) > 1e-9: ref = mx.q_rotate(mx.q_axis_angle(d, np.radians(roll)), ref)
+        B = np.column_stack([wr['blade'], wr['edge'], np.cross(wr['blade'], wr['edge'])])
+        Wd = np.column_stack([d, ref, np.cross(d, ref)])
+        q_sock = mx.m3_to_q(Wd @ B.T)
+        if wr['sock'] != wr['hand']:
+            q_sock = mx.q_mul(q_sock, mx.q_conj(mx.norm(q[wr['sock']])))   # the socket hangs off the hand unchanged
+        r.set_world_rot(wr['hand'], mx.norm(q_sock), q, t, s, W)
+
+
+def _grip_w(wp):
+    """How far the off-hand is on the hilt: grip_w when given (0..1), else 1 for a '2h' grip, 0 otherwise."""
+    if 'grip_w' in wp: return float(np.clip(wp['grip_w'], 0.0, 1.0))
+    return 1.0 if str(wp.get('grip', '1h')).lower().startswith('2h') else 0.0
 
 
 def _knee_on_floor(pts, La, Lb, floor, ankle_y, target=None):

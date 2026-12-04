@@ -5,6 +5,11 @@
 # over the reference's (pelvis height / yaw / roll, chest counter-turn, foot roll, head height), and a scorecard graded
 # green / amber / red (motionlab/metrics.py). Without --against the reference is the numbers measured from Kenshi's
 # clips for this skeleton (motionlab/data/kenshi_gaits.json): scorecard only, no reference picture or curves.
+# One-shot clips (jumps, knockdowns, rolls) and combat sheets (--spec m.move.json, synthesized by passes.py) get a
+# one-shot card instead: hip smoothness, the lowest joint against the floor and, for combat, the hit-stops, the grip on
+# the hilt and the blade's clearance. --audit <reference clip> reads the reference into a sheet (analyze.py), makes the move
+# from that sheet and reports the clean-room numbers: how few numbers the sheet holds and how often the result sits on
+# the reference's own pose.
 # The page is written locally; a page made with Kenshi's own clips holds pictures of them: keep it to yourself.
 # Author: PZA. GPLv3.
 import base64, html, io, os
@@ -12,6 +17,47 @@ import numpy as np
 from . import metrics, motion, existing, profiles
 
 FPS = 30
+
+
+def oneshot_frames(drv, cd, fps=FPS):
+    """World matrices of every bone over a one-shot clip, start to end once."""
+    n = max(2, int(round(cd.length * fps))); drv.reset()
+    return np.array([np.array(drv.pose(cd.fn(min(k / fps, cd.length), cd.length), dt=1 / fps)[3]) for k in range(n + 1)])
+
+
+def oneshot_card(F, rig, root, fps=FPS, tel=None):
+    """Rows (measure, value, grade) for a one-shot: hip smoothness, lowest joint, and the combat numbers if any."""
+    H0 = float(rig.Wrest[root][1, 3]); r = F[:, root, :3, 3]
+    v = np.diff(r, axis=0) * fps; dv = np.linalg.norm(np.diff(v, axis=0), axis=1)
+    jerk = np.linalg.norm(np.diff(r, n=3, axis=0), axis=1) * fps ** 3 if len(r) > 3 else np.zeros(1)
+    body = [i for i, nm in enumerate(rig.names) if not any(k in nm for k in ('Prop', 'Footstep', 'Nub'))]
+    low = float(F[:, body, 1, 3].min()) / H0
+    g = lambda x, a, b: 'green' if x <= a else ('amber' if x <= b else 'red')
+    rows = [('hip speed change per frame (m/s)', float(dv.max()) if len(dv) else 0.0, g(float(dv.max()) if len(dv) else 0.0, 0.5, 1.0)),
+            ('pelvis jerk (m/s^3, rms)', float(np.sqrt(np.mean(jerk ** 2))), g(float(np.sqrt(np.mean(jerk ** 2))), 60, 150)),
+            ('lowest joint (x standing height)', low, 'green' if low > -0.03 else 'red')]
+    if tel:
+        p1 = tel['passes']['pass1']; p4 = tel['passes']['pass4']
+        rows.append(('pelvis jerk before smoothing', float(p1['pelvis_jerk']), 'none'))
+        if p4.get('impact_sharpness') is not None:
+            rows.append(('hit-stop sharpness (speed in / out)', float(p4['impact_sharpness']), 'green' if p4['impact_sharpness'] >= 2 else 'amber' if p4['impact_sharpness'] >= 1.2 else 'red'))
+        rows.append(('off-hand off the hilt (m)', float(tel['grip_miss_m']), g(float(tel['grip_miss_m']), 0.01, 0.03)))
+        if tel.get('min_blade_clearance_m') is not None:
+            c = float(tel['min_blade_clearance_m']); rows.append(('blade clearance to torso / head (m)', c, 'green' if c >= -0.005 else 'amber' if c >= -0.03 else 'red'))
+        rows.append(('planted foot drift (m)', float(tel['foot_lock_miss_m']), g(float(tel['foot_lock_miss_m']), 0.01, 0.03)))
+    return rows
+
+
+def _oneshot_section(title, model, F, rig, root, rows, gifs, extra=''):
+    sec = ['<section><h2>%s</h2>' % html.escape(title)]
+    if gifs:
+        g = base64.b64encode(_render(model, [F], ['ours'], root)).decode()
+        sec.append('<img class="gif" alt="%s" src="data:image/gif;base64,%s">' % (html.escape(title), g))
+    sec.append('<table><thead><tr><th>Measure</th><th>Value</th><th></th></tr></thead><tbody>')
+    for k, v, gr in rows:
+        sec.append('<tr><td>%s</td><td>%.3f</td><td><span class="dot %s" title="%s"></span></td></tr>' % (html.escape(k), v, gr, gr))
+    sec.append('</tbody></table>%s</section>' % extra)
+    return ''.join(sec)
 
 
 def our_frames(drv, cd, fps=FPS):
@@ -82,8 +128,9 @@ def _resample(v, n):
     return np.interp(np.linspace(0, 1, n, endpoint=False), x, v, period=1.0)
 
 
-def build(model, out_dir, against=None, clips=('walk', 'run'), log=print, gifs=True):
-    """Write <out_dir>/studio.html. Returns {clip: {metric: (ours, reference, grade)}}."""
+def build(model, out_dir, against=None, clips=('walk', 'run'), log=print, gifs=True, specs=(), audit=None):
+    """Write <out_dir>/studio.html. Returns {clip: {metric: (ours, reference, grade)}} (one-shots: {metric: (value,
+    None, grade)}); with audit, result['_audit'] holds the clean-room report."""
     rm = existing.rigmap_from_skeleton(model)
     if rm is None: raise ValueError('the Studio reads bodies with a Kenshi-style (Bip01) skeleton')
     drv = motion.Driver(motion.Rig(model.skeleton, rm)); rig = drv.rig
@@ -93,7 +140,12 @@ def build(model, out_dir, against=None, clips=('walk', 'run'), log=print, gifs=T
     result = {}; sections = []
     for name in clips:
         cd = by.get(name)
-        if cd is None or not cd.loop: log('studio: no looping clip %r, skipped' % name); continue
+        if cd is None: log('studio: no clip %r, skipped' % name); continue
+        if not cd.loop:                                          # a one-shot: its own card, no cycle to line up
+            F = oneshot_frames(drv, cd); rows = oneshot_card(F, rig, root)
+            result[name] = {k: (v, None, g) for k, v, g in rows}
+            log('studio %s (one-shot): ' % name + ', '.join('%s %s' % (k.split(' (')[0], g) for k, v, g in rows))
+            sections.append(_oneshot_section(name, model, F, rig, root, rows, gifs)); continue
         F = our_frames(drv, cd)
         ours, oc = metrics.cycle(F, rig.Wrest, R, FPS)
         ref, rc, RF = None, None, None
@@ -131,6 +183,25 @@ def build(model, out_dir, against=None, clips=('walk', 'run'), log=print, gifs=T
             sec.append(_svg(k, v, r_))
         sec.append('</div></section>')
         sections.append(''.join(sec))
+    from . import passes, analyze as an
+    jobs = [(os.path.splitext(os.path.basename(str(sp)))[0].replace('.move', ''), sp, None) for sp in specs]
+    if audit:
+        sheet = an.analyze(audit)
+        jobs.append(('audit: ' + os.path.basename(audit), sheet, audit))
+    for title, sp, ref in jobs:
+        clip, tel = passes.synthesize(drv, sp)
+        F = np.asarray(clip.world); rows = oneshot_card(F, rig, root, tel=tel)
+        result[title] = {k: (v, None, g) for k, v, g in rows}
+        extra = ''
+        if ref is not None:
+            rep_ = an.audit(sp, ref, F, rig.names); result['_audit'] = rep_
+            extra = ('<p class="sub">Clean room: the sheet holds %d numbers for %d reference samples (%.2f%%); curve-like fields: %s; '
+                     'frames on the reference pose: %.0f%%. %s</p>' % (rep_['sheet_numbers'], rep_.get('reference_samples', 0),
+                     100 * rep_.get('density', 0), ', '.join(rep_['curve_like_fields']) or 'none',
+                     100 * rep_.get('frames_on_reference_pose', 0), 'Independent.' if rep_['independent'] else 'NOT independent.'))
+            log('studio audit: %s' % rep_)
+        log('studio %s (combat): ' % title + ', '.join('%s %s' % (k.split(' (')[0], g) for k, v, g in rows))
+        sections.append(_oneshot_section(title, model, F, rig, root, rows, gifs, extra))
     os.makedirs(out_dir, exist_ok=True)
     page = PAGE.replace('{{SECTIONS}}', '\n'.join(sections)).replace('{{REF}}', html.escape(
         'Kenshi clips from ' + os.path.basename(against) if against else

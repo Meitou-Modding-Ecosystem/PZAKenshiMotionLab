@@ -5,7 +5,9 @@
 #   python -m motionlab sequence <rigged.glb> --steps "walk:2,run:1.5:0.3" -o <out.glb> [--gif out.gif]
 #   python -m motionlab view     <rigged.glb> [--clip walk] -o <file.gif>
 #   python -m motionlab info     <model.glb | model.mesh>
-#   python -m motionlab studio   <model.glb | model.mesh> [--against <Kenshi .skeleton>] -o <out folder>
+#   python -m motionlab studio   <model.glb | model.mesh> [--against <Kenshi .skeleton>] [--spec m.move.json] [--audit ref] -o <out folder>
+#   python -m motionlab analyze  <ref clip .glb | .skeleton> -o <out.move.json> [--clip name] [--fps 60]
+#   python -m motionlab synthesize <model.glb | model.mesh> --spec <move.json> -o <out.glb> [--gif out.gif] [--telemetry t.json]
 import argparse, json, os, sys
 import numpy as np
 
@@ -91,7 +93,38 @@ def cmd_studio(a):
     from . import studio
     m = _load(a.model, a.skeleton)
     if m.skeleton is None: sys.exit('no skeleton in %s (give --skeleton)' % a.model)
-    studio.build(m, a.out, against=a.against, clips=tuple(c.strip() for c in a.clips.split(',') if c.strip()), gifs=not a.no_gifs)
+    studio.build(m, a.out, against=a.against, clips=tuple(c.strip() for c in a.clips.split(',') if c.strip()), gifs=not a.no_gifs,
+                 specs=a.spec or (), audit=a.audit)
+
+
+def cmd_analyze(a):
+    from . import analyze
+    try: analyze.main(a.ref, a.out, clip=a.clip, fps=a.fps)
+    except (analyze.AnalyzeError, analyze.SpecError) as e: sys.exit('analyze: %s' % e)
+
+
+def cmd_synthesize(a):
+    from . import bake, existing, gltf, motion, passes
+    m = _load(a.model, a.skeleton)
+    if m.skeleton is None: sys.exit('no skeleton in %s (rig it first or pass --skeleton)' % a.model)
+    rm = existing.rigmap_from_skeleton(m)
+    if rm is None: sys.exit('unrecognised skeleton in %s' % a.model)
+    drv = motion.Driver(motion.Rig(m.skeleton, rm))
+    try: clip, tel = passes.synthesize(drv, a.spec, fps=a.fps, smooth_iters=a.smooth_iters, name=a.name)
+    except passes.SpecError as e: sys.exit('synthesize: %s' % e)
+    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+    sz = gltf.write_glb(a.out, m, [clip], tails=rm.get('tails'))
+    tp = a.telemetry or os.path.splitext(a.out)[0] + '.telemetry.json'
+    with open(tp, 'w', encoding='utf-8') as f: json.dump(tel, f, indent=1)
+    p1, p4 = tel['passes']['pass1'], tel['passes']['pass4']
+    print('wrote %s (%.1f KB, %d frames, %.2f s, hits at %s s); pelvis jerk %.0f -> %.0f, hip speed step %.2f -> %.2f m/s'
+          % (a.out, sz / 1024.0, tel['frames'], tel['length_s'], tel['hit_frames_s'], p1['pelvis_jerk'], p4['pelvis_jerk'],
+             p1['max_hip_dv'], p4['max_hip_dv']))
+    print('wrote', tp)
+    if a.gif:
+        rc = gltf.read_clips(a.out); back = gltf.load_glb(a.out)
+        bake.gif_from_clip(back, back.skeleton, rc[clip.name], float(clip.times[-1]), a.gif, fps=a.fps, label=clip.name)
+        print('wrote', a.gif)
 
 
 def main(argv=None):
@@ -152,10 +185,24 @@ def main(argv=None):
     st.add_argument('model'); st.add_argument('-o', '--out', required=True); st.add_argument('--skeleton')
     st.add_argument('--against', help="a Kenshi .skeleton with this body's walk / run clips")
     st.add_argument('--clips', default='walk,run'); st.add_argument('--no-gifs', action='store_true')
+    st.add_argument('--spec', action='append', metavar='MOVE.json', help='a combat sheet: synthesized and graded as a one-shot')
+    st.add_argument('--audit', metavar='REF', help='a reference clip: read it into a sheet, synthesize, and check the result is independent')
+
+    an = sub.add_parser('analyze', help='turn a reference clip into a sparse animation sheet (.move.json)')
+    an.add_argument('ref'); an.add_argument('-o', '--out', required=True)
+    an.add_argument('--clip', help='clip name (a .skeleton holds many; default the first)')
+    an.add_argument('--fps', type=float, default=60.0)
+
+    sy = sub.add_parser('synthesize', help='make a combat move on a body from a .move.json (4-pass clean-room synthesis)')
+    sy.add_argument('model'); sy.add_argument('--spec', required=True); sy.add_argument('-o', '--out', required=True)
+    sy.add_argument('--skeleton'); sy.add_argument('--name'); sy.add_argument('--fps', type=int, default=30)
+    sy.add_argument('--smooth-iters', type=int, default=4, dest='smooth_iters')
+    sy.add_argument('--telemetry', help='telemetry JSON path (default <out>.telemetry.json)')
+    sy.add_argument('--gif', help='optional preview GIF path')
 
     a = ap.parse_args(argv)
     {'rig': cmd_rig, 'export': cmd_export, 'decimate': cmd_decimate, 'sequence': cmd_sequence,
-     'view': cmd_view, 'info': cmd_info, 'studio': cmd_studio}[a.cmd](a)
+     'view': cmd_view, 'info': cmd_info, 'studio': cmd_studio, 'analyze': cmd_analyze, 'synthesize': cmd_synthesize}[a.cmd](a)
 
 
 if __name__ == '__main__':

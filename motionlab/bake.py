@@ -29,6 +29,12 @@ def bake(driver, cd, fps=30, warm_cycles=2):
     Q = np.array(Q); T = np.array(T); S = np.array(S)
     if cd.loop:                                   # close the loop exactly
         Q[-1] = Q[0]; T[-1] = T[0]; S[-1] = S[0]
+    return clip_from_frames(rig, cd.name, times, Q, T, S, cd.loop, cd.speed, cd.note)
+
+
+def clip_from_frames(rig, name, times, Q, T, S, loop=False, speed=0.0, note=''):
+    """A Clip from per-frame locals (Q (frames, bones, 4), T / S (frames, bones, 3)), keyed the way bake() keys."""
+    Q = np.array(Q, float); T = np.array(T, float); S = np.array(S, float)
     for k in range(1, len(Q)):                    # quaternion continuity for linear interpolation
         flip = np.einsum('bi,bi->b', Q[k], Q[k - 1]) < 0
         Q[k][flip] *= -1
@@ -40,7 +46,7 @@ def bake(driver, cd, fps=30, warm_cycles=2):
         if b == rig.b(rig.map['root']) or b == rig.b(rig.map['body']) or np.ptp(T[:, b], axis=0).max() > 1e-6: tr['t'] = T[:, b]
         if b in wing_roots or np.ptp(S[:, b], axis=0).max() > 1e-6: tr['s'] = S[:, b]
         tracks[b] = tr
-    return Clip(cd.name, times, tracks, cd.loop, cd.speed, cd.note)
+    return Clip(name, np.asarray(times, float), tracks, loop, speed, note)
 
 
 def sample_read_clip(sk, clip_nodes, t):

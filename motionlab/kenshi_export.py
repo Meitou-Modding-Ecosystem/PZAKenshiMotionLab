@@ -301,6 +301,24 @@ def contract(skel_paths, info, levels_of=None, landing=None):
             'landing': landing or {}, 'clips': clips}
 
 
+COMBAT_FORMAT = 'pza.combat.contract'
+
+
+def combat_contract(spec, info):
+    """What the game side needs to play a synthesized combat move: its Kenshi name, length, the impact (hit) times
+    from the move sheet and whether the record must relocate the character. spec: the .move.json (path / dict);
+    info: this clip's entry from build() (kenshi_name, length_s, travel_m, relocates)."""
+    from .passes import load_spec
+    sp = load_spec(spec)
+    L = float(info.get('length_s', sp['length_s']))
+    hits = [round(min(b['t'], L), 4) for b in sp['beats'] if b['tag'] == 'impact']
+    return {'format': COMBAT_FORMAT, 'version': 1, 'kenshi_name': info.get('kenshi_name'), 'move': sp['name'],
+            'length_s': round(L, 4), 'hit_frames_s': hits,
+            'hit_frames': [int(round(h * float(info.get('keys_per_s', 30.0)))) for h in hits],
+            'relocates': bool(info.get('relocates', False)), 'travel_m': info.get('travel_m', [0.0, 0.0, 0.0]),
+            'weapon': {'hand': sp['weapon']['dom'], 'two_handed_at_hits': [b['grip'] == '2h' for b in sp['beats'] if b['tag'] == 'impact']}}
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='python -m motionlab.kenshi_export', description=__doc__.split('\n')[0] if __doc__ else None)
     ap.add_argument('glb'); ap.add_argument('--skeleton', required=True); ap.add_argument('-o', '--out', required=True)
