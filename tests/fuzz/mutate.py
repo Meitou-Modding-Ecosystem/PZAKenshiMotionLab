@@ -38,7 +38,21 @@ MUTANTS = [
     ('motionlab/motion.py', "hilt = grip - sep * d", "hilt = grip + sep * d", ['tests/test_combat_passes.py']),
     ('motionlab/analyze.py', "yaw = np.degrees(np.unwrap(np.arctan2(D[:, 0, 2], D[:, 2, 2])))",
      "yaw = np.degrees(np.arctan2(D[:, 0, 2], D[:, 2, 2]))", ['tests/test_combat_passes.py']),
-    ('motionlab/analyze.py', "if yv[1] > 0.5 or yv[2] < -0.6:", "if False:", ['tests/test_combat_passes.py']),
+    ('motionlab/analyze.py', "if wv[1] > 0.5 or (yv[2] < -0.6 and not spinning):", "if False:", ['tests/test_combat_passes.py']),
+    # 2026-12-04 (2): the plan items and the smoothness fixes
+    ('motionlab/reference.py', "if table is None: return match_rig(sk.names)[1]", "if table is None: table = MIXAMO",
+     ['tests/test_combat_passes.py']),
+    ('motionlab/analyze.py', "if act_s[o] > 1.5 * act_s[hand_side] + 1e-6: hand_side = o", "pass", ['tests/test_combat_passes.py']),
+    ('motionlab/motion.py', "                pts, phi = self._swivel(pts, self.torso(W), self._swivel_prev.get(side, 0.0))",
+     "                phi = 0.0", ['tests/test_combat_passes.py']),
+    ('motionlab/motion.py', "            ref = prev - d * (prev @ d)", "            ref = d * 0.0", ['tests/test_combat_passes.py']),
+    ('motionlab/passes.py', "F['foot_yaw'][nm] = planted_yaw(te, a0) * (1 - w_) + body_yaw(tsn) * w_", "F['foot_yaw'][nm] = py_",
+     ['tests/test_combat_passes.py']),
+    ('motionlab/passes.py', "j = int(np.argmax(cand)); e[k] = max(0.0, float(cand[j]))", "j = k; e[k] = mag[k]", ['tests/test_combat_passes.py']),
+    ('motionlab/passes.py', "                m0 = m[k]  ", "                m0 = 0.0 * m[k]  ", ['tests/test_combat_passes.py']),
+    ('motionlab/passes.py', "p[1] = body.ankle[sd] + SWING_LIFT * H * np.sin(np.pi * u) ** 2", "p[1] = body.ankle[sd] + SWING_LIFT * H * np.sin(np.pi * u)",
+     ['tests/test_combat_passes.py']),
+    ('motionlab/passes.py', "'dir': ry(yaw_w) @ dir_at(t),", "'dir': ry(yaw_w) @ mx.norm(v0[sl['dir']]),", ['tests/test_combat_passes.py']),
 ]
 
 caught = 0

@@ -1,10 +1,74 @@
-# PZA's Kenshi Motion Lab - reference clips (e.g. Mixamo downloads converted with tools/fbx_to_glb.py): load a
-# skeleton-only .glb, map its bones to roles, and measure falls / knockdowns and get-ups. Only NUMBERS come out
+# PZA's Kenshi Motion Lab - reference clips (Mixamo downloads converted with tools/fbx_to_glb.py, Rigify, SMPL /
+# BlendCap, Rokoko / QuickMagic / DeepMotion exports, Kenshi's own Bip01): load a skeleton-only .glb, map its bones to
+# roles whatever the rig names them, and measure falls / knockdowns, get-ups, rolls, jumps. Only NUMBERS come out
 # (timings, heights relative to the body, angles, contact times); no animation data is kept. Author: PZA. GPLv3.
+import re
 import numpy as np
 from . import mathx as mx
 from .gltf import read_glb_raw, read_clips, node_worlds, node_local, GlbError, _at
 from .model import Skeleton
+
+# role -> candidate bone names (matched case-insensitively, after any 'prefix:' or 'prefix|')
+RIGS = {
+    'mixamo': {'hips': ['Hips'], 'spine': ['Spine'], 'chest': ['Spine2', 'Spine1'], 'neck': ['Neck'], 'head': ['Head'], 'head_top': ['HeadTop_End'],
+               'l_thigh': ['LeftUpLeg'], 'l_knee': ['LeftLeg'], 'l_foot': ['LeftFoot'], 'l_toe': ['LeftToeBase'],
+               'r_thigh': ['RightUpLeg'], 'r_knee': ['RightLeg'], 'r_foot': ['RightFoot'], 'r_toe': ['RightToeBase'],
+               'l_shoulder': ['LeftArm'], 'l_elbow': ['LeftForeArm'], 'l_hand': ['LeftHand'],
+               'r_shoulder': ['RightArm'], 'r_elbow': ['RightForeArm'], 'r_hand': ['RightHand']},
+    'rigify': {'hips': ['DEF-spine', 'ORG-spine'], 'spine': ['DEF-spine.001'], 'chest': ['DEF-spine.003', 'DEF-spine.002'],
+               'neck': ['DEF-spine.004'], 'head': ['DEF-spine.006', 'DEF-spine.005'],
+               'l_thigh': ['DEF-thigh.L'], 'l_knee': ['DEF-shin.L'], 'l_foot': ['DEF-foot.L'], 'l_toe': ['DEF-toe.L'],
+               'r_thigh': ['DEF-thigh.R'], 'r_knee': ['DEF-shin.R'], 'r_foot': ['DEF-foot.R'], 'r_toe': ['DEF-toe.R'],
+               'l_shoulder': ['DEF-upper_arm.L'], 'l_elbow': ['DEF-forearm.L'], 'l_hand': ['DEF-hand.L'],
+               'r_shoulder': ['DEF-upper_arm.R'], 'r_elbow': ['DEF-forearm.R'], 'r_hand': ['DEF-hand.R']},
+    'smpl': {'hips': ['Pelvis', 'pelvis', 'm_avg_Pelvis'], 'spine': ['Spine1', 'spine1', 'm_avg_Spine1'],
+             'chest': ['Spine3', 'spine3', 'm_avg_Spine3'], 'neck': ['Neck', 'neck', 'm_avg_Neck'], 'head': ['Head', 'head', 'm_avg_Head'],
+             'l_thigh': ['L_Hip', 'left_hip', 'm_avg_L_Hip'], 'l_knee': ['L_Knee', 'left_knee', 'm_avg_L_Knee'],
+             'l_foot': ['L_Ankle', 'left_ankle', 'm_avg_L_Ankle'], 'l_toe': ['L_Foot', 'left_foot', 'm_avg_L_Foot'],
+             'r_thigh': ['R_Hip', 'right_hip', 'm_avg_R_Hip'], 'r_knee': ['R_Knee', 'right_knee', 'm_avg_R_Knee'],
+             'r_foot': ['R_Ankle', 'right_ankle', 'm_avg_R_Ankle'], 'r_toe': ['R_Foot', 'right_foot', 'm_avg_R_Foot'],
+             'l_shoulder': ['L_Shoulder', 'left_shoulder', 'm_avg_L_Shoulder'], 'l_elbow': ['L_Elbow', 'left_elbow', 'm_avg_L_Elbow'],
+             'l_hand': ['L_Wrist', 'left_wrist', 'm_avg_L_Wrist'],
+             'r_shoulder': ['R_Shoulder', 'right_shoulder', 'm_avg_R_Shoulder'], 'r_elbow': ['R_Elbow', 'right_elbow', 'm_avg_R_Elbow'],
+             'r_hand': ['R_Wrist', 'right_wrist', 'm_avg_R_Wrist']},
+    # Rokoko / QuickMagic / DeepMotion exports mostly use these (or Mixamo's names, matched above)
+    'rokoko': {'hips': ['Hips', 'hip', 'pelvis'], 'spine': ['Spine', 'spine', 'abdomen'], 'chest': ['Spine2', 'Chest', 'chest', 'spine2'],
+               'neck': ['Neck', 'neck'], 'head': ['Head', 'head'],
+               'l_thigh': ['LeftThigh', 'LeftUpLeg', 'lThigh', 'l_thigh', 'thigh_l'], 'l_knee': ['LeftShin', 'LeftLeg', 'lShin', 'l_calf', 'calf_l'],
+               'l_foot': ['LeftFoot', 'lFoot', 'l_foot', 'foot_l'], 'l_toe': ['LeftToe', 'LeftToeBase', 'lToe', 'l_toe', 'ball_l'],
+               'r_thigh': ['RightThigh', 'RightUpLeg', 'rThigh', 'r_thigh', 'thigh_r'], 'r_knee': ['RightShin', 'RightLeg', 'rShin', 'r_calf', 'calf_r'],
+               'r_foot': ['RightFoot', 'rFoot', 'r_foot', 'foot_r'], 'r_toe': ['RightToe', 'RightToeBase', 'rToe', 'r_toe', 'ball_r'],
+               'l_shoulder': ['LeftArm', 'LeftUpperArm', 'lShldr', 'upperarm_l'], 'l_elbow': ['LeftForeArm', 'LeftLowerArm', 'lForeArm', 'lowerarm_l'],
+               'l_hand': ['LeftHand', 'lHand', 'hand_l'],
+               'r_shoulder': ['RightArm', 'RightUpperArm', 'rShldr', 'upperarm_r'], 'r_elbow': ['RightForeArm', 'RightLowerArm', 'rForeArm', 'lowerarm_r'],
+               'r_hand': ['RightHand', 'rHand', 'hand_r']},
+    'kenshi': {'hips': ['Bip01 Pelvis', 'Bip01'], 'spine': ['Bip01 Spine'], 'chest': ['Bip01 Spine2', 'Bip01 Spine1'],
+               'neck': ['Bip01 Neck'], 'head': ['Bip01 Head'],
+               'l_thigh': ['Bip01 L Thigh'], 'l_knee': ['Bip01 L Calf'], 'l_foot': ['Bip01 L Foot'], 'l_toe': ['Bip01 L Toe0'],
+               'r_thigh': ['Bip01 R Thigh'], 'r_knee': ['Bip01 R Calf'], 'r_foot': ['Bip01 R Foot'], 'r_toe': ['Bip01 R Toe0'],
+               'l_shoulder': ['Bip01 L UpperArm'], 'l_elbow': ['Bip01 L Forearm'], 'l_hand': ['Bip01 L Hand'],
+               'r_shoulder': ['Bip01 R UpperArm'], 'r_elbow': ['Bip01 R Forearm'], 'r_hand': ['Bip01 R Hand']},
+}
+
+
+def _bare(name):
+    return re.split(r'[:|]', name)[-1].strip().lower()
+
+
+def match_rig(names):
+    """(rig family, {role: bone index}) for the table in RIGS that finds the most roles. Names match case-insensitively
+    after any 'prefix:' / 'prefix|' (mixamorig:Hips, Armature|Hips, hips all match 'Hips')."""
+    bare = [_bare(n) for n in names]
+    best = (None, {})
+    for fam, tab in RIGS.items():
+        got = {}
+        for role, cands in tab.items():
+            for c in cands:
+                hit = [i for i, b in enumerate(bare) if b == c.lower()]
+                if hit: got[role] = hit[0]; break
+        if len(got) > len(best[1]): best = (fam, got)
+    return best
+
 
 MIXAMO = {  # role -> bone name suffix after "mixamorig:"
     'hips': 'Hips', 'spine': 'Spine', 'chest': 'Spine2', 'neck': 'Neck', 'head': 'Head', 'head_top': 'HeadTop_End',
@@ -41,7 +105,10 @@ def load_reference(path):
     return sk, clip, length
 
 
-def roles(sk, table=MIXAMO):
+def roles(sk, table=None):
+    """{role: bone index}. table None: the best of RIGS for this skeleton's names (any supported rig); a dict
+    {role: name suffix} (like MIXAMO): the old exact matching."""
+    if table is None: return match_rig(sk.names)[1]
     out = {}
     for role, suffix in table.items():
         hit = [i for i, n in enumerate(sk.names) if n == suffix or n.endswith(':' + suffix)]

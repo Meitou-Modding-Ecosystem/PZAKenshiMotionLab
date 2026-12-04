@@ -5,7 +5,8 @@
 #   1. Fritsch-Carlson monotone cubics through the beats (no overshoot), feet locked in place (x, y and z) for each
 #      stance interval, swing feet carried between their locks in the pelvis's turning frame (so a spin steps round);
 #   2. swing arcs: a beat with `arc` moves the weapon hand on a circle in its plane with minimum-jerk timing (an arc
-#      into an impact keeps its speed to the hit), plus overlap: the pelvis leads, then the spine, the weapon, the head;
+#      may ask for "timing": "strike" instead: it keeps its speed to the hit), plus overlap: the pelvis leads, then the
+#      spine, the weapon, the head;
 #   3. grounding (knees and body stay above the floor) and clearance: the blade (hand_pos .. hand_pos + blade_len * dir)
 #      is kept out of the torso and head capsules, pushing the hand out along the shortest way;
 #   4. closed-loop smoothing, up to smooth_iters times: quaternion log-space (rotations) and position-space averaging,
@@ -32,6 +33,10 @@ GRIPS = ('1h', '1h_R', '1h_L', '2h', 'none')
 LEAD_S = {'pelvis': 0.06, 'spine': 0.03, 'weapon': 0.0, 'head': -0.04}   # overlap: pelvis leads, the head trails
 TORSO_R, HEAD_R, BLADE_R = 0.12, 0.10, 0.015    # capsule radii, pelvis heights
 HILT = 0.08                    # the first part of the blade (hilt / guard, pelvis heights) is allowed near the body
+PASS3_TRIES = 8                # pass 3 re-poses a frame at most this many times
+ARM_CLEAR = 0.98
+SWIVEL_STEP = 8.0              # an elbow's turn round the torso changes at most this many degrees a frame               # an arm counts as out of the torso at this ellipse value (1 = touching)
+FOOT_TWIST = 35.0              # degrees the body may turn over a planted foot before the foot pivots with it
 SWING_LIFT = 0.07              # a stepping foot's highest lift, pelvis heights
 CONVERGE = 0.02                # pass 4 stops when the pelvis jerk and hip speed change improve less than this
 VEC = (('pel', 3), ('rot', 3), ('chest', 3), ('head', 3), ('hand_L', 3), ('hand_R', 3), ('foot_L', 3), ('foot_R', 3),
@@ -123,7 +128,8 @@ def load_spec(src):
             if sd is None: sd = {'ccw': 90.0, 'cw': -90.0}.get(a.get('sweep'), None)
             if sd is None: raise SpecError(w + ' arc: sweep_deg (or sweep cw / ccw) wanted')
             nb['arc'] = {'plane_normal': n, 'sweep_deg': _num(sd, w + ' arc.sweep_deg', -340, 340),
-                         'sweep': 'ccw' if float(sd) >= 0 else 'cw', 'hand': a.get('hand') if a.get('hand') in ('L', 'R') else None}
+                         'sweep': 'ccw' if float(sd) >= 0 else 'cw', 'hand': a.get('hand') if a.get('hand') in ('L', 'R') else None,
+                         'timing': 'strike' if a.get('timing') == 'strike' else 'min_jerk'}
         out.append(nb); prev = nb
     if abs(out[0]['t']) > 1e-6 or abs(out[-1]['t'] - L) > 1e-3: raise SpecError('the first beat must be at 0 s and the last at length_s')
     wp = js.get('weapon', {}) or {}
@@ -145,7 +151,8 @@ def load_spec(src):
 class VecTrack:
     """Vectors at times; between keys a Fritsch-Carlson monotone cubic per component (it never overshoots a key, so a
     pose held between two beats stays held). A key's ease says how the segment arrives at it: 'smooth' (flows through),
-    'fall' (speeds up into it: an impact), 'out' (fast start, settles in), 'lin'. A key in `stops` (an impact) is left
+    'fall' (speeds up into it: an impact; it leaves the previous key at the speed it already has), 'out' (fast start,
+    settles in), 'lin'. A key in `stops` (an impact) is left
     from rest: the body stops on the hit."""
 
     def __init__(self, ts, V, eases=None, stops=None):
@@ -163,7 +170,11 @@ class VecTrack:
         eases = eases or ['smooth'] * n
         for k in range(n - 1):
             e = eases[k + 1]
-            if e == 'fall': self.m0[k], self.m1[k] = 0.0, 2 * d[k]
+            if e == 'fall':                                        # speeds up into the key, leaving the last one at
+                m0 = m[k]                                          # the speed it already had (a spin running into a
+                m1 = 2 * d[k] - m0                                 # sweep keeps turning): end slope 2d - start, kept
+                lo_, hi_ = np.minimum(d[k], 3 * d[k]), np.maximum(d[k], 3 * d[k])   # between d and 3d (no overshoot)
+                self.m0[k], self.m1[k] = m0, np.clip(m1, lo_, hi_)
             elif e == 'out': self.m0[k], self.m1[k] = 2 * d[k], 0.0
             elif e == 'lin': self.m0[k], self.m1[k] = d[k], d[k]
             else: self.m0[k], self.m1[k] = m[k], m[k + 1]
@@ -286,6 +297,15 @@ def _frames(body, spec, fps):
                                     b['hand_rel']['L'], b['hand_rel']['R'], b['l_foot'], b['r_foot'],
                                     mx.norm(np.asarray(b['dir'], float)), [b['roll_deg']], [1.0 if b['grip'] == '2h' else 0.0]]))
     tr = VecTrack(bt, np.array(rows), [b['ease'] for b in beats], [b['tag'] == 'impact' for b in beats])
+    # the blade direction turns on the sphere between beats (a slerp along the same timing curve), not component by
+    # component: forward to backward over the head would pass near zero length and whip round in a frame or two
+    prog = VecTrack(bt, np.arange(len(beats), dtype=float), [b['ease'] for b in beats], [b['tag'] == 'impact' for b in beats])
+    dirs = [mx.norm(np.asarray(b['dir'], float)) for b in beats]
+    def dir_at(t):
+        p_ = float(np.clip(prog.at(float(np.clip(t, 0.0, L)))[0], 0.0, len(beats) - 1))
+        k_ = min(int(p_), len(beats) - 2); u_ = p_ - k_
+        q_ = mx.q_between(dirs[k_], dirs[k_ + 1])
+        return mx.norm(mx.q_rotate(mx.q_slerp(mx.q_identity(), q_, u_), dirs[k_]))
     sl, o = {}, 0
     for k, w in VEC: sl[k] = slice(o, o + w); o += w
     def ch(t): return tr.at(float(np.clip(t, 0.0, L)))
@@ -293,7 +313,14 @@ def _frames(body, spec, fps):
     def world(rel, origin_v, yaw):  return origin_v + ry(yaw) @ (np.asarray(rel, float) * H)
     def pelvis_at(v):
         p = v[sl['pel']]; return np.array([P0[0] + p[0] * H, p[1] * H, P0[2] + p[2] * H])
-    dom = spec['weapon']['dom']; off = 'L' if dom == 'R' else 'R'
+    # which hand holds the weapon: a beat's own '1h_R' / '1h_L', else the hand it was already in ('2h', '1h'), starting
+    # with weapon.dom; 'none' = no weapon in hand. A frame takes the beat it is moving TOWARD (the swing into a '1h_L'
+    # hit is the left hand's)
+    side, armed, cur = [], [], spec['weapon']['dom']
+    for b in beats:
+        if b['grip'] in ('1h_R', '1h_L'): cur = b['grip'][-1]
+        side.append(cur); armed.append(b['grip'] != 'none')
+    def beat_toward(t): return min(int(np.searchsorted(bt, t - 1e-9)), len(beats) - 1)
     impacts = [b['t'] for b in beats if b['tag'] == 'impact']
     # feet: one lock per stance interval (the foot's sheet place at the interval's start, on the ground)
     ah = spec['ankle_height']
@@ -313,16 +340,18 @@ def _frames(body, spec, fps):
         F = {'t': float(t), 'pel': pelvis_at(vp), 'rot': q_body(vp[sl['rot']]), 'yaw': float(vp[sl['rot']][1]),
              'chest': q_exp(np.radians(vs[sl['chest']])), 'head': q_exp(np.radians(vh[sl['head']])),
              'hand': {sd: world(v0[sl['hand_' + sd]], pel_w, yaw_w) for sd in 'LR'},
-             'dir': ry(yaw_w) @ mx.norm(v0[sl['dir']]), 'roll': float(v0[sl['roll']][0]),
+             'dir': ry(yaw_w) @ dir_at(t), 'roll': float(v0[sl['roll']][0]),
              'two': float(np.clip(v0[sl['two']][0], 0.0, 1.0)),
              'impact': any(abs(t - ti) <= 0.5 / fps for ti in impacts)}
+        kb = beat_toward(t); F['dom'] = side[kb]; F['armed'] = armed[kb]
+        dom = F['dom']
         # pass 2: arcs (the hand on a circle in the beat's plane, min-jerk / strike timing), in the turning body frame
         for k in range(1, len(beats)):
             a_ = beats[k].get('arc')
             if not a_ or not (bt[k - 1] < t <= bt[k] + 1e-9): continue
             sd = a_.get('hand') or dom
             u = (t - bt[k - 1]) / max(bt[k] - bt[k - 1], 1e-9)
-            s_ = strike(u) if beats[k]['tag'] == 'impact' else min_jerk(u)
+            s_ = strike(u) if a_.get('timing') == 'strike' else min_jerk(u)
             pa, pb = np.asarray(beats[k - 1]['hand_rel'][sd]), np.asarray(beats[k]['hand_rel'][sd])
             F['hand'][sd] = world(arc_point(pa, pb, a_['plane_normal'], a_['sweep_deg'], s_), pel_w, yaw_w)
             if sd == dom:
@@ -342,43 +371,86 @@ def _frames(body, spec, fps):
                     ve, vn = ch(te), ch(tsn)
                     ra = ry(float(ve[sl['rot']][1])).T @ (pa - pelvis_at(ve)); rb = ry(float(vn[sl['rot']][1])).T @ (pb - pelvis_at(vn))
                     u = (t - te) / max(tsn - te, 1e-9); w = smoothstep(u)
-                    p = pel0 + ry(yaw0) @ (ra * (1 - w) + rb * w)
-                    p[1] = body.ankle[sd] + SWING_LIFT * H * np.sin(np.pi * u)
+                    turning = pel0 + ry(yaw0) @ (ra * (1 - w) + rb * w)   # carried round with the body (a spin
+                    straight = pa * (1 - w) + pb * w                      # steps round), but lifting off and landing
+                    r_ = np.sin(np.pi * u) ** 2                           # along the plain path, at rest at both ends
+                    p = turning * r_ + straight * (1 - r_)
+                    p[1] = body.ankle[sd] + SWING_LIFT * H * np.sin(np.pi * u) ** 2   # lifts and lands at rest
                 elif prv:                                      # stepped off and never put down: follow the sheet
                     p = foot_world(v0, sd); p[1] = max(p[1], body.ankle[sd])
                 elif nxt:                                      # not down yet: hang where it will land
                     p = foot_world(v0, sd); p[1] = max(p[1], body.ankle[sd])
                 else: p = foot_world(v0, sd)
                 F['feet'][nm] = p
-            F['foot_yaw'][nm] = float(vp[sl['rot']][1])
+            # a planted foot keeps its own heading until the body has turned more than FOOT_TWIST away from it, then
+            # pivots with it (a spin turns on the ball of the foot); a lifted foot faces where the body faces
+            def body_yaw(tt): return float(ch(tt + LEAD_S['pelvis'] * fade(tt))[sl['rot']][1])
+            def planted_yaw(tt, start): py0 = body_yaw(tt); return py0 - float(np.clip(py0 - body_yaw(start), -FOOT_TWIST, FOOT_TWIST))
+            py_ = float(vp[sl['rot']][1])
+            iv = next((a for a, b, p_ in lk if a - 1e-9 <= t <= b + 1e-9), None)
+            if iv is not None: F['foot_yaw'][nm] = planted_yaw(t, iv)
+            else:                                          # in the air (no snap at lift-off or landing)
+                prv = [(a, b) for a, b, p_ in lk if b < t]
+                nxt = [a for a, b, p_ in lk if a > t]
+                if prv and nxt:                            # between two plants: from the heading it lifted with to
+                    a0, te = prv[-1]; tsn = nxt[0]          # the body's heading at the landing, eased at both ends,
+                    w_ = smoothstep((t - te) / max(tsn - te, 1e-9))   # so it lands without turning
+                    F['foot_yaw'][nm] = planted_yaw(te, a0) * (1 - w_) + body_yaw(tsn) * w_
+                elif prv:
+                    a0, te = prv[-1]; off0 = planted_yaw(te, a0) - body_yaw(te)
+                    w_ = smoothstep((t - te) / 0.3)
+                    F['foot_yaw'][nm] = py_ + off0 * (1 - w_)
+                else: F['foot_yaw'][nm] = py_
         out.append(F)
     return ts, out
 
 
 def _driver_spec(body, spec, F):
-    H = body.H; wp = spec['weapon']; dom = wp['dom']; off = 'L' if dom == 'R' else 'R'
+    H = body.H; wp = spec['weapon']; dom = F['dom']; off = 'L' if dom == 'R' else 'R'
     feet = dict(F['feet']); feet['_stance'] = set(F['stance'])
     sp = {'root_offset': tuple(F['pel'] - body.P0), 'root_rot': F['rot'], 'body_rot': F['chest'], 'head_rot': F['head'],
           'feet': feet, 'foot_delta': {nm: mx.q_axis_angle([0, 1, 0], np.radians(y)) for nm, y in F['foot_yaw'].items()},
           'knee_floor': 0.035 * H, 'body_floor': 0.03 * H,
           'weapon': {'dom': dom, 'grip_w': F['two'], 'hand_pos': F['hand'][dom].copy(), 'dir': F['dir'].copy(),
-                     'roll_deg': F['roll'], 'grip_sep': wp['grip_sep'] * H}}
-    if F['two'] < 1.0: sp['hands'] = {off: F['hand'][off].copy()}       # the free hand (the hilt pulls it by grip_w)
+                     'roll_deg': F['roll'], 'grip_sep': wp['grip_sep'] * H,
+                     'off_pos': F['hand'][off].copy()}}                  # the free hand's place (the hilt pulls it by grip_w)
+    if not F['armed']:                                                     # 'none': both hands free, no weapon
+        sp.pop('weapon'); sp['hands'] = {sd: F['hand'][sd].copy() for sd in 'LR'}
     return sp
 
 
 def _pose_all(body, spec, frames, fps):
     """Pass 3 + the full pose of every frame: blade clearance pushes the weapon hand (stored back into the frame, so
     the next smoothing works on the cleared path), then the driver poses it. -> (Q, T, S, W, frame specs, numbers)."""
-    drv, H = body.drv, body.H; wp = spec['weapon']; dom = wp['dom']; off = 'L' if dom == 'R' else 'R'
+    drv, H = body.drv, body.H; wp = spec['weapon']
     bl = wp['blade_len'] * H
     Q, T, S, Ws, specs = [], [], [], [], []
-    pushes, worst, grip_miss, lock = 0, float('inf'), 0.0, 0.0
+    pushes, worst, grip_miss, lock, hand_pushes, arm_e, arm_pushes = 0, float('inf'), 0.0, 0.0, 0, float('inf'), 0
+    need = []
     drv.reset()
     for F in frames:
-        for attempt in range(4):
+        dom = F['dom']; off = 'L' if dom == 'R' else 'R'
+        fwd_tries, last_e = 0, -1.0
+        for attempt in range(PASS3_TRIES):
+            last = attempt == PASS3_TRIES - 1
             sp = _driver_spec(body, spec, F)
             q, t, s, W = drv.pose(sp, dt=1.0 / fps)
+            # (a) hands kept out of the torso (a hand target inside the body would drag the arm through it)
+            tor = drv.torso(W); moved = False
+            for sd in ((dom, off) if F['armed'] else ('L', 'R')):
+                if not F['armed'] or sd == dom or F['two'] < 1.0:
+                    np_, m_ = drv.push_out_of_torso(F['hand'][sd], tor)
+                    if m_: F['hand'][sd] = np_; moved = True; hand_pushes += 1
+            if moved and not last: continue
+            # (b) an arm the elbow swivel could not take round the torso (an off-hand reaching across the chest to a
+            #     hilt on the far side): both hands come forward, away from the chest, until it clears
+            e_min = min(drv._arm_clear(drv.rig.chain_points(ch, W), tor) for e, ch in drv.arms)
+            if e_min < ARM_CLEAR and not last and fwd_tries < 3 and e_min > last_e + 0.005:   # (only while it helps)
+                fwd = tor[3]; step = 1.5 * (ARM_CLEAR - e_min) * tor[5] + 0.01 * H
+                for sd in 'LR': F['hand'][sd] = F['hand'][sd] + fwd * step
+                arm_pushes += 1; fwd_tries += 1; last_e = e_min; continue
+            if not F['armed']: break
+            # (c) the blade kept out of the torso and head capsules
             g = drv.socket_pos(dom, W); d = F['dir']
             p0, p1 = g + HILT * H * d, g + bl * d
             hit = None
@@ -387,21 +459,47 @@ def _pose_all(body, spec, frames, fps):
                 gap = dist - (R + BLADE_R * H)
                 if hit is None or gap < hit[0]: hit = (gap, cp, cq)
             if bl <= HILT * H or hit is None: break
-            if hit[0] >= -1e-4 or attempt == 3:
+            if hit[0] >= -1e-4 or last:
                 worst = min(worst, hit[0]); break
             nrm = hit[1] - hit[2]
             nrm = nrm / np.linalg.norm(nrm) if np.linalg.norm(nrm) > 1e-9 else mx.q_rotate(F['rot'], [0.0, 0.0, 1.0])
             F['hand'][dom] = F['hand'][dom] + nrm * (-hit[0] + 0.004 * H)
             if F['two'] > 0: F['hand'][off] = F['hand'][off] + nrm * (-hit[0] + 0.004 * H)
             pushes += 1
-        if F['two'] >= 0.999:
+        if F['armed'] and F['two'] >= 0.999:
             grip_miss = max(grip_miss, float(np.linalg.norm(drv.socket_pos(off, W) - (drv.socket_pos(dom, W) - wp['grip_sep'] * H * F['dir']))))
+        tor = drv.torso(W)
+        for e, ch in drv.arms:
+            arm_e = min(arm_e, drv._arm_clear(drv.rig.chain_points(ch, W), tor))
         for e, ch in drv.legs:
             if e['name'] in F['stance']:
                 lock = max(lock, float(np.linalg.norm(drv.rig.chain_points(ch, W)[-1] - F['feet'][e['name']])))
         Q.append(q.copy()); T.append(t.copy()); S.append(s.copy()); Ws.append(W.copy()); specs.append(sp)
+        need.append(dict(drv._swivel_prev))
+    # the elbow turns round the torso are spread over the neighbouring frames (at most SWIVEL_STEP degrees a frame,
+    # starting early instead of snapping when an arm first needs to go round), then every frame is posed again with them
+    sides = sorted({sd for d in need for sd in d})
+    if sides and any(abs(v) > 1e-6 for d in need for v in d.values()):
+        env = {}
+        for sd in sides:
+            v = np.array([d.get(sd, 0.0) for d in need]); mag = np.abs(v); n_ = len(v); e = np.zeros(n_); sg = np.ones(n_)
+            for k in range(n_):
+                cand = mag - SWIVEL_STEP * np.abs(np.arange(n_) - k)
+                j = int(np.argmax(cand)); e[k] = max(0.0, float(cand[j])); sg[k] = np.sign(v[j]) or 1.0
+            env[sd] = e * sg
+        Q, T, S, Ws = [], [], [], []
+        drv.reset()
+        for k, sp in enumerate(specs):
+            if 'weapon' in sp: sp['weapon']['swivel'] = {sd: float(env[sd][k]) for sd in sides}
+            q, t, s, W = drv.pose(sp, dt=1.0 / fps)
+            Q.append(q.copy()); T.append(t.copy()); S.append(s.copy()); Ws.append(W.copy())
+        arm_e = float('inf')
+        for W in Ws:
+            tor = drv.torso(W)
+            for e_, ch in drv.arms: arm_e = min(arm_e, drv._arm_clear(drv.rig.chain_points(ch, W), tor))
     nums = {'clearance_pushes': pushes, 'min_blade_clearance_m': (None if worst == float('inf') else round(float(worst), 4)),
-            'grip_miss_m': round(grip_miss, 4), 'foot_lock_miss_m': round(lock, 4)}
+            'grip_miss_m': round(grip_miss, 4), 'foot_lock_miss_m': round(lock, 4), 'hand_torso_pushes': hand_pushes,
+            'arm_torso_min': round(float(arm_e), 3), 'arm_forward_pushes': arm_pushes}
     return np.array(Q), np.array(T), np.array(S), np.array(Ws), specs, nums
 
 
@@ -410,10 +508,10 @@ def _metrics(body, Ws, frames, fps):
     v = np.diff(root, axis=0) * fps
     dv = np.linalg.norm(np.diff(v, axis=0), axis=1)
     jerk = np.linalg.norm(np.diff(root, n=3, axis=0), axis=1) * fps ** 3 if len(root) > 3 else np.zeros(1)
-    sock = np.array([body.drv.socket_pos(body.dom, W) for W in Ws])
+    sock = np.array([body.drv.socket_pos(F['dom'], W) for W, F in zip(Ws, frames)])
     sharp, speed = [], []
     for k, F in enumerate(frames):
-        if F['impact'] and 1 <= k < len(frames) - 1:
+        if F['impact'] and 1 <= k < len(frames) - 1 and frames[k - 1]['dom'] == F['dom'] == frames[k + 1]['dom']:
             vin = float(np.linalg.norm(sock[k] - sock[k - 1])) * fps; vout = float(np.linalg.norm(sock[k + 1] - sock[k])) * fps
             sharp.append(vin / max(vout, 0.05)); speed.append(vin)
     return {'pelvis_jerk': round(float(np.sqrt(np.mean(jerk ** 2))), 3), 'max_hip_dv': round(float(dv.max()) if len(dv) else 0.0, 4),
@@ -422,20 +520,20 @@ def _metrics(body, Ws, frames, fps):
 
 def _smooth(frames):
     """One round of pass 4: [1 2 1]/4 averaging per channel, positions straight, rotations in quaternion log-space
-    about each frame's own value. The clip's first and last frames stay. The weapon (hands, blade direction, grip) is
-    held on every impact frame, so no window ever averages the swing in with the stop after it: frames before the hit
-    lean on the hit's own value, frames after it too, and the hit-stop stays sharp."""
+    about each frame's own value. The clip's first and last frames stay. Impact frames are masked out: every channel
+    (body and weapon) keeps its value there, so no window averages the swing in with the stop after it: frames before
+    the hit lean on the hit's own pose, frames after it too, and the hit-stop stays sharp."""
     n = len(frames); new = [dict(F, hand=dict(F['hand'])) for F in frames]
     avg = lambda x, y, z: 0.25 * x + 0.5 * y + 0.25 * z
     for k in range(1, n - 1):
         a, F, b = frames[k - 1], frames[k], frames[k + 1]
         nf = new[k]
+        if F['impact']: continue                                           # masked: the hit holds
         nf['pel'] = avg(a['pel'], F['pel'], b['pel'])
         for key in ('rot', 'chest', 'head'):
             q0 = F[key]
             la = q_log(mx.q_mul(mx.q_conj(q0), a[key])); lb = q_log(mx.q_mul(mx.q_conj(q0), b[key]))
             nf[key] = mx.norm(mx.q_mul(q0, q_exp(0.25 * la + 0.25 * lb)))
-        if F['impact']: continue                                           # the weapon holds on the hit
         nf['hand'] = {sd: avg(a['hand'][sd], F['hand'][sd], b['hand'][sd]) for sd in F['hand']}
         nf['dir'] = mx.norm(avg(a['dir'], F['dir'], b['dir']))
         nf['two'] = float(np.clip(avg(a['two'], F['two'], b['two']), 0, 1)); nf['roll'] = float(avg(a['roll'], F['roll'], b['roll']))
@@ -449,7 +547,7 @@ def synthesize(drv, spec, fps=30, smooth_iters=4, name=None):
     fps = int(fps)
     if not 5 <= fps <= 120: raise SpecError('fps: 5..120')
     smooth_iters = int(np.clip(smooth_iters, 0, 16))
-    body = _Body(drv); body.dom = spec['weapon']['dom']
+    body = _Body(drv)
     ts, frames = _frames(body, spec, fps)
     Q, T, S, Ws, specs, nums = _pose_all(body, spec, frames, fps)
     m1 = _metrics(body, Ws, frames, fps); hist = [m1]; used = 0; pushes = nums['clearance_pushes']
@@ -477,8 +575,9 @@ def synthesize(drv, spec, fps=30, smooth_iters=4, name=None):
            'yaw_span_deg': round(float(max(yaws) - min(yaws)), 2),
            'counters': {'clav_lifts': drv.clav_lifts, 'weapon_reach_clamps': drv.weapon_reach_clamps,
                         'knee_floor_hits': drv.knee_floor_hits, 'body_floor_lifts': drv.body_floor_lifts,
-                        'hand_releases': drv.hand_releases, 'clearance_pushes': pushes}}
+                        'hand_releases': drv.hand_releases, 'clearance_pushes': pushes, 'arm_swivels': drv.arm_swivels}}
     tel.update({k: v for k, v in nums.items() if k != 'clearance_pushes'})
+    tel['arm_torso_note'] = 'arm_torso_min: smallest torso ellipse value along the arms (>= 1 = outside the body)'
     return clip, tel
 
 

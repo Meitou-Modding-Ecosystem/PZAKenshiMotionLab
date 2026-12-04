@@ -18,7 +18,7 @@
    "pelvis": {"pos": [0, 0.8, 0.32], "rot_deg": [24, 0, 0]}, "chest_deg": [18, 4, 0], "head_deg": [-10, 0, 0],
    "hand_rel": {"R": [-0.03, 0.14, 0.46], "L": [0.0, 0.18, 0.38]}, "dir": [0, -0.6, 1],
    "l_foot": [0.12, 0.09, 0.55],
-   "arc": {"plane_normal": [1, 0, 0], "sweep_deg": 150}},
+   "arc": {"plane_normal": [1, 0, 0], "sweep_deg": 150, "timing": "strike"}},
   {"t": 1.25, "tag": "hold", "ease": "lin",
    "pelvis": {"pos": [0, 0.79, 0.33], "rot_deg": [25, 0, 0]},
    "hand_rel": {"R": [-0.03, 0.12, 0.47], "L": [0.0, 0.16, 0.39]}, "dir": [0, -0.62, 1]},

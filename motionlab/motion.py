@@ -15,8 +15,12 @@ FOOT_ROLL_MIN = 0.02           # feet roll when a toe sits this far (x height) a
 
 
 CLAV_LIFT_MAX_DEG = 24.0       # a held weapon over the head lifts the clavicle up to this much (the shoulder shrug)
+TORSO_RX, TORSO_RZ = 0.175, 0.12   # the torso around the spine line, x standing pelvis height: half-width / half-depth
+                                    # (Kenshi's male body at 1.1-1.5 m: 0.16-0.18 wide, 0.11-0.12 deep, 2026-12-04)
 PROP_NEAR = 0.15               # a Prop socket counts as the grip only within this x arm length of its hand
-ELBOW_WEAPON = (0.35, -0.6, -0.7)   # where an elbow points while holding a weapon: out, down, back (body frame, side +x)
+ELBOW_WEAPON = (0.5, 0.45, -0.75)  # where an elbow points while holding a weapon: away from the torso, to its own side,
+                                   # down the spine line
+SWIVEL_RELAX = 4.0             # an elbow turned round the torso eases back at most this many degrees a frame
 q_log, q_exp = mx.q_log, mx.q_exp
 
 
@@ -330,12 +334,13 @@ class Driver:
         for e, ch in self.arms:
             hd = r.idx.get(e.get('hand'))
             if hd is None: continue
-            sock = r.idx.get(e.get('prop'), hd)
+            prop = r.idx.get(e.get('prop'), hd)
             reach = float(sum(r.length[b] for b in ch))
-            # a socket far from its own hand is not a grip: Kenshi's Prop1 hangs off the LEFT hand but sits 36 cm away,
-            # at the RIGHT hand (male / female_skeleton, 2026-12-04); such a hand holds with its own bone
-            if np.linalg.norm(r.Wrest[sock][:3, 3] - r.Wrest[hd][:3, 3]) > PROP_NEAR * reach: sock = hd
-            Rs = r.Wrest[sock][:3, :3] / np.linalg.norm(r.Wrest[sock][:3, :3], axis=0)
+            # the Prop socket always sets the weapon's ORIENTATION (Prop1 / Prop2 lie along dir); it is also the GRIP
+            # POINT unless it sits far from its own hand: Kenshi's Prop1 hangs off the LEFT hand but sits 36 cm away, at
+            # the RIGHT hand (male / female_skeleton, 2026-12-04), so that hand grips at its own bone
+            sock = prop if np.linalg.norm(r.Wrest[prop][:3, 3] - r.Wrest[hd][:3, 3]) <= PROP_NEAR * reach else hd
+            Rs = r.Wrest[prop][:3, :3] / np.linalg.norm(r.Wrest[prop][:3, :3], axis=0)
             fa = ch[-1]                                           # the arm's direction at the wrist (forearm -> hand):
             along = mx.norm(r.Wrest[hd][:3, 3] - r.Wrest[fa][:3, 3])   # Kenshi's hand bone points at its Prop, not
                                                                   # down the hand, so its own direction is no guide
@@ -343,7 +348,7 @@ class Driver:
             blade = max(axes, key=lambda a: float((Rs @ a) @ along))
             rest_ax = [a for a in axes if abs(a @ blade) < 0.5]
             edge = max(rest_ax, key=lambda a: float((Rs @ a)[2]))
-            out[e['side']] = {'clav': r.idx.get(e.get('clavicle')), 'hand': hd, 'sock': sock, 'blade': blade, 'edge': edge,
+            out[e['side']] = {'clav': r.idx.get(e.get('clavicle')), 'hand': hd, 'sock': sock, 'prop': prop, 'blade': blade, 'edge': edge,
                               'reach': reach}
         return out
 
@@ -408,6 +413,7 @@ class Driver:
         self.springs = {}; self.knee_floor_hits = 0; self.hand_releases = 0; self.body_floor_lifts = 0; self.swing_caps = 0; self.knee_floor_lifts = 0
         self.hip_caps = 0
         self.clav_lifts = 0; self.weapon_reach_clamps = 0; self.grip_miss_m = 0.0     # weapon rule counters
+        self.arm_swivels = 0; self._swivel_prev = {}; self._edge_prev = {}
 
     def _placed_arms(self, spec, W):
         """Sides whose hand the arm solver will place this frame: a reference clip's hands, and hands put down that
@@ -416,7 +422,7 @@ class Driver:
         wp = spec.get('weapon')
         if wp:                                                    # hands on a weapon: its own solver places them
             dom = wp.get('dom', 'R'); out.add(dom)
-            if _grip_w(wp) > 0: out.add('L' if dom == 'R' else 'R')
+            if _grip_w(wp) > 0 or wp.get('off_pos') is not None: out.add('L' if dom == 'R' else 'R')
         want = dict(spec.get('hands', {})); want.update({k: None for k in spec.get('hands_down', {})})
         for e, ch in self.arms:
             if e['side'] not in want or len(ch) < 2: continue
@@ -642,7 +648,7 @@ class Driver:
 
     def socket_axes(self, side, W):
         """(blade, edge) world directions of that hand's socket."""
-        wr = self.weapon_rig[side]; R = W[wr['sock']][:3, :3] / np.linalg.norm(W[wr['sock']][:3, :3], axis=0)
+        wr = self.weapon_rig[side]; R = W[wr['prop']][:3, :3] / np.linalg.norm(W[wr['prop']][:3, :3], axis=0)
         return R @ wr['blade'], R @ wr['edge']
 
     def _solve_weapon(self, wp, spec, q, t, s, W):
@@ -666,10 +672,13 @@ class Driver:
             hp1 = hp1 + (hp2 - hp1) * gw
         hp = hp1
         self._arm_to(dom, hp, d, roll, spec, q, t, s, W)
-        if not two: return
+        op = wp.get('off_pos')                                    # the free hand's own place (else where it is)
+        if not two:
+            if op is not None and off in self.weapon_rig: self._arm_to(off, np.asarray(op, float), None, 0.0, spec, q, t, s, W)
+            return
         grip = self.socket_pos(dom, W)
         hilt = grip - sep * d
-        free = self.socket_pos(off, W)
+        free = np.asarray(op, float) if op is not None else self.socket_pos(off, W)
         self._arm_to(off, free + (hilt - free) * gw, d if gw >= 0.5 else None, roll, spec, q, t, s, W)
         if gw >= 0.999:
             self.grip_miss_m = max(self.grip_miss_m, float(np.linalg.norm(self.socket_pos(off, W) - hilt)))
@@ -691,6 +700,79 @@ class Driver:
         self.weapon_reach_clamps += 1
         return centre + (hp - centre) * lo_
 
+    def torso(self, W):
+        """The torso as an elliptic tube about the spine line (pelvis -> neck): (a, b, side axis, forward axis, rx, rz)."""
+        r = self.rig; root = r.b(self.map['root'])
+        nk = self.map.get('neck'); top = r.idx.get(nk) if nk in r.idx else r.b(self.map['head'])
+        R = W[root][:3, :3] / np.linalg.norm(W[root][:3, :3], axis=0)
+        R0 = r.Wrest[root][:3, :3] / np.linalg.norm(r.Wrest[root][:3, :3], axis=0)
+        D = R @ R0.T                                              # the root's turn from rest, in world axes
+        H = float(r.Wrest[root][1, 3])
+        return W[root][:3, 3], W[top][:3, 3], D @ np.array([1.0, 0, 0]), D @ np.array([0, 0, 1.0]), TORSO_RX * H, TORSO_RZ * H
+
+    @staticmethod
+    def torso_depth(p, T):
+        """How far inside the torso point p is: (x / rx)^2 + (z / rz)^2 under 1 = inside (the ellipse value e)."""
+        a, b, sx, fz, rx, rz = T; ab = b - a; L2 = float(ab @ ab)
+        u = float(np.clip((p - a) @ ab / L2, 0.0, 1.0)) if L2 > 1e-12 else 0.0
+        v = p - (a + ab * u)
+        return float(np.hypot((v @ sx) / rx, (v @ fz) / rz))
+
+    def push_out_of_torso(self, p, T, margin=1.05):
+        """p moved straight out of the torso (in its own cross-section) until e = margin; unchanged when outside."""
+        e = self.torso_depth(p, T)
+        if e >= margin: return p, False
+        a, b, sx, fz, rx, rz = T; ab = b - a; L2 = float(ab @ ab)
+        u = float(np.clip((p - a) @ ab / L2, 0.0, 1.0)) if L2 > 1e-12 else 0.0
+        c = a + ab * u; v = p - c
+        x, z = float(v @ sx), float(v @ fz)
+        if abs(x) < 1e-9 and abs(z) < 1e-9: z = 1e-3              # dead centre: out the front
+        k = margin / max(np.hypot(x / rx, z / rz), 1e-9)
+        return p + sx * (x * k - x) + fz * (z * k - z), True
+
+    def _arm_clear(self, pts, T):
+        """The smallest torso ellipse value along an arm (upper arm from 35%, forearm to 80%: the shoulder joint and
+        the hand on the hilt are allowed close)."""
+        S, E, Wr = pts[0], pts[1], pts[-1]
+        smp = [S + (E - S) * f for f in (0.35, 0.6, 0.8, 1.0)] + [E + (Wr - E) * f for f in (0.25, 0.5, 0.8)]
+        return min(self.torso_depth(p, T) for p in smp)
+
+    @staticmethod
+    def _depth_many(P, T):
+        """torso_depth for an array of points (..., 3)."""
+        a, b, sx, fz, rx, rz = T; ab = b - a; L2 = float(ab @ ab)
+        u = np.clip(((P - a) @ ab) / L2, 0.0, 1.0) if L2 > 1e-12 else np.zeros(P.shape[:-1])
+        v = P - (a + u[..., None] * ab)
+        return np.hypot((v @ sx) / rx, (v @ fz) / rz)
+
+    def _swivel(self, pts, T, prev=0.0):
+        """Turn the elbow about the shoulder -> wrist line until the arm is out of the torso (an arm reaching across the
+        body goes round it instead of through it). The search starts from LAST frame's turn (prev) and takes the
+        nearest angle that clears, so the elbow never flips from one side of the arm to the other between frames; all
+        angles (every 2.5 degrees) are tried at once. -> (points, turn in degrees)"""
+        if len(pts) != 3: return pts, 0.0
+        S, E, Wr = (np.asarray(x, float) for x in pts); u = mx.norm(Wr - S)
+        if abs(prev) < 1e-9 and self._arm_clear(pts, T) >= 1.0: return pts, 0.0
+        phis = np.concatenate([np.arange(-180.0, 180.0, 2.5), [prev]])
+        a = np.radians(phis)[:, None]; v = E - S
+        Er = S + v * np.cos(a) + np.cross(u, v) * np.sin(a) + u * (u @ v) * (1 - np.cos(a))   # Rodrigues, every angle
+        fu = np.array([0.35, 0.6, 0.8, 1.0])[None, :, None]; ff = np.array([0.25, 0.5, 0.8])[None, :, None]
+        smp = np.concatenate([S + (Er[:, None, :] - S) * fu, Er[:, None, :] + (Wr - Er[:, None, :]) * ff], axis=1)
+        clear = self._depth_many(smp, T).min(axis=1)
+        dist = np.abs(phis - prev) + 1e-3 * np.abs(phis)
+        ok = clear >= 1.0
+        if ok.any():
+            j = int(np.argmin(np.where(ok, dist, np.inf))); phi = float(phis[j])
+            # ease back toward no turn when it is no longer needed (a slowly fading turn, not a snap)
+            if abs(phi) > 1e-9:
+                back = phi - np.sign(phi) * min(abs(phi), SWIVEL_RELAX)
+                k = int(np.argmin(np.abs(phis - back)))
+                if ok[k] and abs(phis[k]) < abs(phi): phi = float(phis[k])
+        else:
+            phi = float(phis[int(np.argmax(clear))])
+        Ep = S + mx.q_rotate(mx.q_axis_angle(u, np.radians(phi)), E - S)
+        return np.array([S, Ep, Wr]), phi
+
     def _arm_to(self, side, target, d, roll, spec, q, t, s, W):
         r = self.rig; wr = self.weapon_rig[side]
         e, ch = next((e, ch) for e, ch in self.arms if e['side'] == side)
@@ -705,32 +787,56 @@ class Driver:
                 Rc = W[wr['clav']][:3, :3] / np.linalg.norm(W[wr['clav']][:3, :3], axis=0)
                 r.set_world_rot(wr['clav'], mx.norm(mx.q_mul(mx.q_axis_angle(ax, ang), mx.m3_to_q(Rc))), q, t, s, W)
                 self.clav_lifts += 1
-        bend = mx.norm(np.array([sg * ELBOW_WEAPON[0], ELBOW_WEAPON[1], ELBOW_WEAPON[2]]))
-        if turn is not None: bend = mx.q_rotate(turn, bend)
+        # the elbow points away from the torso (out of the spine line at the arm's middle), to its own side and down:
+        # a direction that turns smoothly as the hand moves round the body, so the elbow does not jump
+        tor = self.torso(W); a_, b_, sx, fz = tor[0], tor[1], tor[2], tor[3]
+        ax = mx.norm(b_ - a_); mid = 0.5 * (W[ch[0]][:3, 3] + np.asarray(target, float))
+        rel = mid - a_; rel = rel - ax * (rel @ ax)
+        out = mx.norm(rel + 0.1 * tor[4] * sg * sx)              # biased to its own side: no spin as the mid passes
+                                                                  # in front of the spine line
+        bend = mx.norm(ELBOW_WEAPON[0] * out + ELBOW_WEAPON[1] * sg * sx + ELBOW_WEAPON[2] * ax)
         for _ in range(2):                                        # (b) reach, then turn the hand; the socket sits a
             pts0 = r.chain_points(ch, W)                          # little off the hand, so once more with its offset
             offv = self.socket_pos(side, W) - W[wr['hand']][:3, 3]
             goal = np.asarray(target, float) - offv
             v = goal - pts0[0]; n = float(np.linalg.norm(v))
             if n > 0.99 * wr['reach']: goal = pts0[0] + v / n * 0.99 * wr['reach']
-            r.aim_chain(ch, leg_ik(pts0, goal, self.up, bend=bend), q, t, s, W)
+            pts = leg_ik(pts0, goal, self.up, bend=bend)
+            forced = (spec.get('weapon') or {}).get('swivel', {}).get(side)
+            if forced is not None:                                # pass 3's smoothed turn for this frame
+                S_, E_, Wr_ = pts; u_ = mx.norm(Wr_ - S_)
+                pts = np.array([S_, S_ + mx.q_rotate(mx.q_axis_angle(u_, np.radians(forced)), E_ - S_), Wr_]); phi = float(forced)
+            else:
+                pts, phi = self._swivel(pts, self.torso(W), self._swivel_prev.get(side, 0.0))
+            self._swivel_prev[side] = phi
+            if abs(phi) > 1e-6: self.arm_swivels += 1
+            r.aim_chain(ch, pts, q, t, s, W)
             if d is not None: self._orient_socket(side, d, roll, turn, q, t, s, W)
 
     def _orient_socket(self, side, d, roll, turn, q, t, s, W):
-        """Turn the hand so its socket's blade axis lies along d and the edge axis faces the body's up (or forward when
-        the blade is vertical), rolled by roll degrees about the blade: one answer per (d, roll), never path-dependent."""
+        """Turn the hand so its socket's blade axis lies along d, rolled by roll degrees about the blade. The edge is
+        carried over from the last frame (parallel transport: the least twist that keeps it square to the new blade),
+        so a blade swinging through vertical keeps its edge instead of flipping it; the first frame after reset() faces
+        the edge to the body's up (or forward when the blade is vertical)."""
         r = self.rig; wr = self.weapon_rig[side]
-        up = mx.q_rotate(turn, self.up) if turn is not None else self.up
-        fwd = mx.q_rotate(turn, [0.0, 0.0, 1.0]) if turn is not None else np.array([0.0, 0.0, 1.0])
-        ref = up - d * (up @ d)
-        if np.linalg.norm(ref) < 0.2: ref = fwd - d * (fwd @ d)
-        ref = mx.norm(ref)
+        prev = self._edge_prev.get(side)
+        ref = None
+        if prev is not None:
+            ref = prev - d * (prev @ d)
+            ref = mx.norm(ref) if np.linalg.norm(ref) > 0.05 else None
+        if ref is None:
+            up = mx.q_rotate(turn, self.up) if turn is not None else self.up
+            fwd = mx.q_rotate(turn, [0.0, 0.0, 1.0]) if turn is not None else np.array([0.0, 0.0, 1.0])
+            ref = up - d * (up @ d)
+            if np.linalg.norm(ref) < 0.2: ref = fwd - d * (fwd @ d)
+            ref = mx.norm(ref)
+        self._edge_prev[side] = ref                               # (stored before the roll: roll is absolute)
         if abs(roll) > 1e-9: ref = mx.q_rotate(mx.q_axis_angle(d, np.radians(roll)), ref)
         B = np.column_stack([wr['blade'], wr['edge'], np.cross(wr['blade'], wr['edge'])])
         Wd = np.column_stack([d, ref, np.cross(d, ref)])
         q_sock = mx.m3_to_q(Wd @ B.T)
-        if wr['sock'] != wr['hand']:
-            q_sock = mx.q_mul(q_sock, mx.q_conj(mx.norm(q[wr['sock']])))   # the socket hangs off the hand unchanged
+        if wr['prop'] != wr['hand']:
+            q_sock = mx.q_mul(q_sock, mx.q_conj(mx.norm(q[wr['prop']])))   # the Prop hangs off the hand unchanged
         r.set_world_rot(wr['hand'], mx.norm(q_sock), q, t, s, W)
 
 

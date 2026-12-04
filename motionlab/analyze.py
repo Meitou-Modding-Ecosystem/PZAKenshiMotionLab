@@ -16,48 +16,9 @@ import numpy as np
 from . import mathx as mx
 from .passes import FORMAT, load_spec, SpecError
 
-# role -> candidate bone names (matched case-insensitively, after any 'prefix:' or 'prefix|')
-RIGS = {
-    'mixamo': {'hips': ['Hips'], 'spine': ['Spine'], 'chest': ['Spine2', 'Spine1'], 'neck': ['Neck'], 'head': ['Head'],
-               'l_thigh': ['LeftUpLeg'], 'l_knee': ['LeftLeg'], 'l_foot': ['LeftFoot'], 'l_toe': ['LeftToeBase'],
-               'r_thigh': ['RightUpLeg'], 'r_knee': ['RightLeg'], 'r_foot': ['RightFoot'], 'r_toe': ['RightToeBase'],
-               'l_shoulder': ['LeftArm'], 'l_elbow': ['LeftForeArm'], 'l_hand': ['LeftHand'],
-               'r_shoulder': ['RightArm'], 'r_elbow': ['RightForeArm'], 'r_hand': ['RightHand']},
-    'rigify': {'hips': ['DEF-spine', 'ORG-spine'], 'spine': ['DEF-spine.001'], 'chest': ['DEF-spine.003', 'DEF-spine.002'],
-               'neck': ['DEF-spine.004'], 'head': ['DEF-spine.006', 'DEF-spine.005'],
-               'l_thigh': ['DEF-thigh.L'], 'l_knee': ['DEF-shin.L'], 'l_foot': ['DEF-foot.L'], 'l_toe': ['DEF-toe.L'],
-               'r_thigh': ['DEF-thigh.R'], 'r_knee': ['DEF-shin.R'], 'r_foot': ['DEF-foot.R'], 'r_toe': ['DEF-toe.R'],
-               'l_shoulder': ['DEF-upper_arm.L'], 'l_elbow': ['DEF-forearm.L'], 'l_hand': ['DEF-hand.L'],
-               'r_shoulder': ['DEF-upper_arm.R'], 'r_elbow': ['DEF-forearm.R'], 'r_hand': ['DEF-hand.R']},
-    'smpl': {'hips': ['Pelvis', 'pelvis', 'm_avg_Pelvis'], 'spine': ['Spine1', 'spine1', 'm_avg_Spine1'],
-             'chest': ['Spine3', 'spine3', 'm_avg_Spine3'], 'neck': ['Neck', 'neck', 'm_avg_Neck'], 'head': ['Head', 'head', 'm_avg_Head'],
-             'l_thigh': ['L_Hip', 'left_hip', 'm_avg_L_Hip'], 'l_knee': ['L_Knee', 'left_knee', 'm_avg_L_Knee'],
-             'l_foot': ['L_Ankle', 'left_ankle', 'm_avg_L_Ankle'], 'l_toe': ['L_Foot', 'left_foot', 'm_avg_L_Foot'],
-             'r_thigh': ['R_Hip', 'right_hip', 'm_avg_R_Hip'], 'r_knee': ['R_Knee', 'right_knee', 'm_avg_R_Knee'],
-             'r_foot': ['R_Ankle', 'right_ankle', 'm_avg_R_Ankle'], 'r_toe': ['R_Foot', 'right_foot', 'm_avg_R_Foot'],
-             'l_shoulder': ['L_Shoulder', 'left_shoulder', 'm_avg_L_Shoulder'], 'l_elbow': ['L_Elbow', 'left_elbow', 'm_avg_L_Elbow'],
-             'l_hand': ['L_Wrist', 'left_wrist', 'm_avg_L_Wrist'],
-             'r_shoulder': ['R_Shoulder', 'right_shoulder', 'm_avg_R_Shoulder'], 'r_elbow': ['R_Elbow', 'right_elbow', 'm_avg_R_Elbow'],
-             'r_hand': ['R_Wrist', 'right_wrist', 'm_avg_R_Wrist']},
-    # Rokoko / QuickMagic / DeepMotion exports mostly use these (or Mixamo's names, matched above)
-    'rokoko': {'hips': ['Hips', 'hip', 'pelvis'], 'spine': ['Spine', 'spine', 'abdomen'], 'chest': ['Spine2', 'Chest', 'chest', 'spine2'],
-               'neck': ['Neck', 'neck'], 'head': ['Head', 'head'],
-               'l_thigh': ['LeftThigh', 'LeftUpLeg', 'lThigh', 'l_thigh', 'thigh_l'], 'l_knee': ['LeftShin', 'LeftLeg', 'lShin', 'l_calf', 'calf_l'],
-               'l_foot': ['LeftFoot', 'lFoot', 'l_foot', 'foot_l'], 'l_toe': ['LeftToe', 'LeftToeBase', 'lToe', 'l_toe', 'ball_l'],
-               'r_thigh': ['RightThigh', 'RightUpLeg', 'rThigh', 'r_thigh', 'thigh_r'], 'r_knee': ['RightShin', 'RightLeg', 'rShin', 'r_calf', 'calf_r'],
-               'r_foot': ['RightFoot', 'rFoot', 'r_foot', 'foot_r'], 'r_toe': ['RightToe', 'RightToeBase', 'rToe', 'r_toe', 'ball_r'],
-               'l_shoulder': ['LeftArm', 'LeftUpperArm', 'lShldr', 'upperarm_l'], 'l_elbow': ['LeftForeArm', 'LeftLowerArm', 'lForeArm', 'lowerarm_l'],
-               'l_hand': ['LeftHand', 'lHand', 'hand_l'],
-               'r_shoulder': ['RightArm', 'RightUpperArm', 'rShldr', 'upperarm_r'], 'r_elbow': ['RightForeArm', 'RightLowerArm', 'rForeArm', 'lowerarm_r'],
-               'r_hand': ['RightHand', 'rHand', 'hand_r']},
-    'kenshi': {'hips': ['Bip01 Pelvis', 'Bip01'], 'spine': ['Bip01 Spine'], 'chest': ['Bip01 Spine2', 'Bip01 Spine1'],
-               'neck': ['Bip01 Neck'], 'head': ['Bip01 Head'],
-               'l_thigh': ['Bip01 L Thigh'], 'l_knee': ['Bip01 L Calf'], 'l_foot': ['Bip01 L Foot'], 'l_toe': ['Bip01 L Toe0'],
-               'r_thigh': ['Bip01 R Thigh'], 'r_knee': ['Bip01 R Calf'], 'r_foot': ['Bip01 R Foot'], 'r_toe': ['Bip01 R Toe0'],
-               'l_shoulder': ['Bip01 L UpperArm'], 'l_elbow': ['Bip01 L Forearm'], 'l_hand': ['Bip01 L Hand'],
-               'r_shoulder': ['Bip01 R UpperArm'], 'r_elbow': ['Bip01 R Forearm'], 'r_hand': ['Bip01 R Hand']},
-}
+from .reference import RIGS, match_rig
 NEED = ('hips', 'l_thigh', 'r_thigh', 'l_foot', 'r_foot', 'l_hand', 'r_hand', 'head')
+GRIP_2H = 0.22                     # hands closer than this (x pelvis height) hold one hilt
 IMPACT_DECEL = 15.0                # pelvis heights / s^2: the least deceleration an impact has
 IMPACT_SCORE = 12.0                # deceleration x share of speed lost (see analyze)
 MAX_FRAMES = 36000                 # 10 minutes at 60 fps: a longer clip is refused, never sampled
@@ -68,24 +29,10 @@ class AnalyzeError(ValueError):
     pass
 
 
-def _bare(name):
-    return re.split(r'[:|]', name)[-1].strip().lower()
-
-
 def match_roles(names):
-    """(rig family, {role: bone index}) for the table that finds the most roles; AnalyzeError when even the best one
-    misses a role the sheet needs."""
-    bare = [_bare(n) for n in names]
-    best = (None, {})
-    for fam, tab in RIGS.items():
-        got = {}
-        for role, cands in tab.items():
-            for c in cands:
-                cl = c.lower()
-                hit = [i for i, b in enumerate(bare) if b == cl]
-                if hit: got[role] = hit[0]; break
-        if len(got) > len(best[1]): best = (fam, got)
-    fam, got = best
+    """(rig family, {role: bone index}) for the rig table that finds the most roles (reference.match_rig);
+    AnalyzeError when even the best one misses a role the sheet needs."""
+    fam, got = match_rig(names)
     miss = [r for r in NEED if r not in got]
     if miss: raise AnalyzeError('no %s bones found (best match: %s rig)' % (', '.join(miss), fam or 'none'))
     return fam, got
@@ -232,9 +179,15 @@ def analyze(path, clip=None, fps=60, max_beats=12, min_beats=6, name=None, noise
         if vin >= 1.0 and decel[k] >= IMPACT_DECEL and decel[k] * (1.0 - vout / vin) >= IMPACT_SCORE:
             # a hand stopping while it travels UP or BACK (in the turning body frame) is the top of a windup, not a
             # hit: strikes land moving down, out or forward
-            hv = hand[dom.lower()][k] - hand[dom.lower()][k - wb]
-            yv = ry_m(yaw[k]).T @ (B.T @ hv); yv = yv / max(np.linalg.norm(yv), 1e-9)
-            if yv[1] > 0.5 or yv[2] < -0.6:
+            # (UP is in the world; BACK is against the turning body, and only while the body is not turning fast: at the
+            # end of a spin the body carries the hand round, and a hand trailing a leading pelvis is a sweep, not an arm
+            # drawing back)
+            hd_ = hand[dom.lower()]
+            wv = hd_[k] - hd_[k - wb]; wv = wv / max(np.linalg.norm(wv), 1e-9)
+            rel_k = lambda j: ry_m(yaw[j]).T @ (B.T @ (hd_[j] - hips[j]))
+            yv = rel_k(k) - rel_k(k - wb); yv = yv / max(np.linalg.norm(yv), 1e-9)
+            spinning = abs(float(yaw[k] - yaw[k - wb])) / max(float(ts[k] - ts[k - wb]), 1e-9) > 90.0
+            if wv[1] > 0.5 or (yv[2] < -0.6 and not spinning):
                 cand.append((float(ts[k]), 6, 'windup')); continue
             impacts.append(k); cand.append((float(ts[k]), 8, 'impact'))
             h = k + wa                                             # a hit-stop: the hand stays slow after it
@@ -268,14 +221,23 @@ def analyze(path, clip=None, fps=60, max_beats=12, min_beats=6, name=None, noise
     # ---- the weapon hand and the grip at each beat
     ds, os_ = dom.lower(), ('l' if dom == 'R' else 'r')
     def yawm(k): return ry_m(yaw[k])
-    beats, prev_k = [], 0
+    beats, prev_k, hand_side = [], 0, dom
     imp_t = {round(float(ts[j]), 6) for j in impacts}
     for t, pr, tag in chosen:
         k = int(np.clip(round(t * fps), 0, n - 1))
         Yk = yawm(k)
         rel = lambda p: [round(float(x), 4) for x in Yk.T @ (body(p[k]) - body(hips[k]))]
         hd = float(np.linalg.norm(hand['l'][k] - hand['r'][k])) / H0
-        grip = '2h' if hd < 0.22 else '1h_' + dom
+        # the grip from how far apart the hands are (pelvis heights): together on a hilt = 2H; apart = one-handed, in
+        # the hand that is working (faster over +-0.25 s). The hand only changes when the other one is clearly busier
+        # (1.5x), so a still moment does not flip it
+        if hd < GRIP_2H: grip = '2h'
+        else:
+            w = slice(max(0, k - int(0.25 * fps)), min(n, k + int(0.25 * fps) + 1))
+            act_s = {sd: float(hsp[sd.lower()][w].mean()) for sd in 'LR'}
+            o = 'L' if hand_side == 'R' else 'R'
+            if act_s[o] > 1.5 * act_s[hand_side] + 1e-6: hand_side = o
+            grip = '1h_' + hand_side
         if grip == '2h':
             dvec = hand[ds][k] - hand[os_][k]
         else:
@@ -293,7 +255,9 @@ def analyze(path, clip=None, fps=60, max_beats=12, min_beats=6, name=None, noise
         b['pelvis']['pos'][1] = round(float(py[k]), 4)
         if beats and tag == 'impact' or (beats and path_len(hand[ds], prev_k, k) > 0.6 * H0):
             arc = _arc(hand[ds], hips, yaw, B, H0, prev_k, k)
-            if arc: b['arc'] = arc
+            if arc:
+                if tag == 'impact': arc['timing'] = 'strike'     # it reached the hit still moving (a hard stop)
+                b['arc'] = arc
         beats.append(b); prev_k = k
     beats[0]['t'] = 0.0; beats[-1]['t'] = round(L, 4)
     ank = [float(foot[s][k, 1] - ground) / H0 for s in 'lr' for a, b_ in stance[s] for k in [int(round(0.5 * (a + b_) * fps))]]

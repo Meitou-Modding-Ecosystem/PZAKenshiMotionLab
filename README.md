@@ -176,17 +176,21 @@ python -m motionlab synthesize <body.glb | body.mesh> --spec motionlab/data/spec
 
 The sheet becomes a clip in four passes (`motionlab/passes.py`):
 
-1. monotone cubics through the beats (no overshoot), feet locked for each planted stretch, stepping feet carried in the
-   body's turning frame (so a spin steps round instead of twisting the legs);
-2. swing arcs on a circle in each strike's plane with minimum-jerk timing (a swing into a hit keeps its speed to
-   the hit), and overlap: the pelvis leads, then the spine, the weapon, the head;
-3. knees and body kept above the floor, and the blade kept out of the torso and head;
-4. smoothing in quaternion log-space and position space, never across a hit (the stop after a hit stays sharp), each
-   round re-posed through the full solver, keeping the best round.
+1. monotone cubics through the beats (no overshoot), the blade direction turning on the sphere between beats, feet
+   locked for each planted stretch, stepping feet carried round with a turning body and lifting off and landing at
+   rest; a planted foot keeps its heading until the body turns 35 degrees past it, then pivots;
+2. swing arcs on a circle in each strike's plane with minimum-jerk timing (an arc with `"timing": "strike"` keeps its
+   speed into a hit instead), and overlap: the pelvis leads, then the spine, the weapon, the head;
+3. knees and body kept above the floor; hands, arms and blade kept out of the body: a hand target inside the torso is
+   moved out, an elbow turns round the torso (planned ahead over the neighbouring frames, so it never snaps), and an
+   arm that still crosses the chest moves both hands forward; the blade stays out of the torso and head;
+4. smoothing in quaternion log-space and position space with hit frames masked out (every channel holds there, so
+   the stop after a hit stays sharp), each round re-posed through the full solver, keeping the best round.
 
-The hands hold the weapon through the arm's `Prop` socket when it sits on the hand (else the hand bone): the blade
-lies along the sheet's direction, the off-hand grips the hilt in two-handed beats, and an overhead hand lifts the
-clavicle. `<out>.telemetry.json` says how it went: hit times, pelvis jerk before / after smoothing, how sharp the hits
+Each beat's grip says which hand holds the weapon (`1h_R`, `1h_L`, or `2h` with the off-hand on the hilt). The arm's
+`Prop1` / `Prop2` socket sets the blade's orientation; it is also the grip point when it sits on the hand (Kenshi's own
+`Prop1` sits at the other hand, so the left hand grips with its own bone). The blade's edge is carried from frame to
+frame, so it never flips as the blade passes vertical, and an overhead hand lifts the clavicle. `<out>.telemetry.json` says how it went: hit times, pelvis jerk before / after smoothing, how sharp the hits
 stop, the off-hand's distance from the hilt, the blade's closest pass to the body, planted-foot drift.
 
 **Write a sheet from a clip** (Mixamo, Rigify, SMPL / BlendCap, Rokoko / QuickMagic / DeepMotion names, or Kenshi's own
@@ -197,7 +201,8 @@ python -m motionlab analyze reference.glb -o out/reference.move.json
 ```
 
 It finds the beats (hand speed peaks, hard stops = impacts, the top of a windup, pelvis dips and rises, turns: a
-spin's yaw stays unwrapped past 360), the planted stretches, the grip and the strike planes. A shaky video capture is
+spin's yaw stays unwrapped past 360), the planted stretches, each beat's grip from how far apart the hands are, and the
+strike planes. `motionlab/reference.py` reads the same rigs (`reference.roles()` picks the rig by its bone names). A shaky video capture is
 smoothed only to find these. The sheet holds numbers at a dozen moments, never a frame-by-frame curve; edit it by hand
 and synthesize it like the starter sheets.
 

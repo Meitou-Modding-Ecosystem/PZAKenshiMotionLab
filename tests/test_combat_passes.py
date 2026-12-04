@@ -173,5 +173,125 @@ ok(shm['source']['rig'] == 'mixamo' and [b['t'] for b in shm['beats'] if b['tag'
 try: analyze.match_roles(['a', 'b', 'c']); ok(False, 'unknown bones accepted')
 except analyze.AnalyzeError as e: ok(True, 'unknown bone names refused (%s)' % e)
 
+
+# 7. the plan, item by item, and the smoothness fixes
+from motionlab import reference
+from motionlab.model import Skeleton
+for fam, nm_map in (('rigify', {'Bip01 Pelvis': 'DEF-spine', 'Bip01 L Thigh': 'DEF-thigh.L', 'Bip01 R Thigh': 'DEF-thigh.R',
+                                'Bip01 L Foot': 'DEF-foot.L', 'Bip01 R Foot': 'DEF-foot.R', 'Bip01 L Hand': 'DEF-hand.L',
+                                'Bip01 R Hand': 'DEF-hand.R', 'Bip01 Head': 'DEF-spine.006'}),
+                    ('smpl', {'Bip01 Pelvis': 'Pelvis', 'Bip01 L Thigh': 'L_Hip', 'Bip01 R Thigh': 'R_Hip', 'Bip01 L Foot': 'L_Ankle',
+                              'Bip01 R Foot': 'R_Ankle', 'Bip01 L Hand': 'L_Wrist', 'Bip01 R Hand': 'R_Wrist', 'Bip01 Head': 'Head'})):
+    sk = Skeleton(); sk.names = [nm_map.get(x, x.replace(' ', '_')) for x in m.skeleton.names]
+    got = reference.roles(sk)
+    ok(reference.match_rig(sk.names)[0] == fam and all(r in got for r in ('hips', 'l_thigh', 'r_hand', 'head')),
+       'reference.py reads a %s skeleton (%d roles)' % (fam, len(got)))
+# per-beat grip: a left-handed one-hand beat puts the weapon in the LEFT hand, and the sheet reader reads it back
+lefty = {'format': 'pza.move.spec', 'name': 'lefty', 'length_s': 1.2, 'weapon': {'dom': 'R'},
+         'stance_L': [[0, 1.2]], 'stance_R': [[0, 1.2]],
+         'beats': [{'t': 0.0, 'grip': '1h_L', 'hand_rel': {'L': [0.22, 0.1, 0.15], 'R': [-0.2, -0.05, 0.05]}, 'dir': [0.3, 0.2, 1]},
+                   {'t': 0.5, 'tag': 'impact', 'ease': 'fall', 'grip': '1h_L', 'hand_rel': {'L': [-0.15, 0.3, 0.45]}, 'dir': [-0.8, 0, 0.6],
+                    'arc': {'plane_normal': [0, 1, 0], 'sweep_deg': -100, 'timing': 'strike'}},
+                   {'t': 1.2, 'tag': 'end', 'grip': '1h_L', 'hand_rel': {'L': [0.1, 0.2, 0.3]}}]}
+clip, tel = passes.synthesize(drv, lefty)
+ok(all(sp['weapon']['dom'] == 'L' for sp in clip.frame_specs), 'a 1h_L sheet holds the weapon in the left hand')
+g = os.path.join(d, 'lefty.glb'); gltf.write_glb(g, m, [clip], tails=rm.get('tails'))
+gr = [b['grip'] for b in analyze.analyze(g)['beats']]
+ok('1h_L' in gr and '1h_R' not in gr, 'the sheet reader reads a left-handed swing as 1h_L (%s)' % gr)
+# impact frames masked on EVERY channel: smoothing leaves the whole hit pose as pass 1 made it
+sp0 = passes.load_spec(os.path.join(SPECS, 'overhead_slam.move.json'))
+c0, t0 = passes.synthesize(drv, sp0, smooth_iters=0); c4, t4 = passes.synthesize(drv, sp0)
+k = t0['hit_frames'][0]
+same = np.allclose(c0.frame_specs[k]['root_offset'], c4.frame_specs[k]['root_offset'], atol=1e-6) and \
+       np.allclose(c0.frame_specs[k]['weapon']['hand_pos'], c4.frame_specs[k]['weapon']['hand_pos'], atol=1e-6)
+moved = not np.allclose(c0.frame_specs[k - 3]['root_offset'], c4.frame_specs[k - 3]['root_offset'], atol=1e-6)
+ok(same and moved and t4['passes']['smoothing_rounds'] > 0, 'smoothing moves the frames around a hit but not the hit itself')
+# arcs default to minimum-jerk timing: the hand eases into a plain (non-strike) arc end
+mj = {'format': 'pza.move.spec', 'name': 'mj', 'length_s': 1.0, 'weapon': {'dom': 'R'}, 'stance_L': [[0, 1]], 'stance_R': [[0, 1]],
+      'beats': [{'t': 0.0, 'grip': '1h_R', 'hand_rel': {'R': [-0.35, 0.3, 0.2]}, 'dir': [-1, 0, 0.3]},
+                {'t': 0.6, 'hand_rel': {'R': [0.1, 0.3, 0.4]}, 'dir': [0.4, 0, 1], 'arc': {'plane_normal': [0, 1, 0], 'sweep_deg': 90}},
+                {'t': 1.0}]}
+ok(passes.load_spec(mj)['beats'][1]['arc']['timing'] == 'min_jerk', 'an arc without timing is minimum-jerk')
+clip, tel = passes.synthesize(drv, mj, smooth_iters=0)
+sk_ = np.array([drv.socket_pos('R', w) for w in clip.world]); sp_ = np.linalg.norm(np.diff(sk_, axis=0), axis=1) * 30
+ok(sp_[17] < 0.2 * sp_[5:15].max(), 'minimum-jerk arc eases into its end beat (%.2f m/s at the end, peak %.2f)' % (sp_[17], sp_[5:15].max()))
+# a Prop that sits far from its hand (Kenshi's Prop1) orients the blade but the hand grips with its own bone
+far = make_biped(props=True); ix = far.skeleton.names.index('Bip01 Prop1')
+far.skeleton.rest_t[ix] = np.array(far.skeleton.rest_t[ix]) + np.array([-0.37, 0, 0])
+dfar = motion.Driver(motion.Rig(far.skeleton, existing.rigmap_from_skeleton(far)))
+wl = dfar.weapon_rig['L']
+dn = mx.norm(np.array([0.2, 0.4, 1.0]))
+q, t, s, W = dfar.pose({'weapon': {'dom': 'L', 'grip': '1h', 'hand_pos': (0.15, 1.3, 0.35), 'dir': dn}})
+ok(dfar.rig.names[wl['sock']] == 'Bip01 L Hand' and dfar.rig.names[wl['prop']] == 'Bip01 Prop1'
+   and float(np.degrees(np.arccos(np.clip(dfar.socket_axes('L', W)[0] @ dn, -1, 1)))) < 1.0
+   and np.linalg.norm(dfar.socket_pos('L', W) - np.array([0.15, 1.3, 0.35])) < 0.02,
+   'a far Prop1 sets the blade direction, the left hand grips at its own bone')
+# arms stay out of the torso; nothing jolts away from the hits; feet never snap their heading
+for nm in ('overhead_slam', 'katana_combo_3hit'):
+    sp, clip, tel = res[nm]
+    clip, tel = passes.synthesize(drv, sp)
+    ok(tel['arm_torso_min'] >= 0.97, '%s: arms stay out of the torso (smallest ellipse value %.3f, %d elbow turns, %d forward pushes)'
+       % (nm, tel['arm_torso_min'], tel['counters']['arm_swivels'], tel['arm_forward_pushes']))
+    P = np.asarray(clip.world)[:, :, :3, 3]; acc = np.linalg.norm(P[2:] - 2 * P[1:-1] + P[:-2], axis=2) * 900
+    body_b = [i for i, n_ in enumerate(drv.rig.names) if not any(x in n_ for x in ('Prop', 'Finger'))]
+    near = set(h + dd for h in tel['hit_frames'] for dd in range(-2, 3))
+    worst = max(float(acc[k - 1, body_b].max()) for k in range(1, len(P) - 1) if k not in near)
+    ok(worst < 150, '%s: no joint jolts away from the hits (worst %.0f m/s^2)' % (nm, worst))
+    yaws = {lg: [float(np.degrees(2 * np.arctan2(sp_['foot_delta'][lg][1], sp_['foot_delta'][lg][3]))) for sp_ in clip.frame_specs] for lg in ('leg_L1', 'leg_R1')}
+    turn_e = 0.0
+    for k in range(1, len(clip.world)):
+        if k in near or clip.frame_specs[k]['weapon']['dom'] != clip.frame_specs[k - 1]['weapon']['dom']: continue
+        dm = clip.frame_specs[k]['weapon']['dom']
+        e0 = drv.socket_axes(dm, clip.world[k - 1])[1]; e1 = drv.socket_axes(dm, clip.world[k])[1]
+        turn_e = max(turn_e, float(np.degrees(np.arccos(np.clip(e0 @ e1, -1, 1)))))
+    ok(turn_e < 30, '%s: the blade edge never flips (largest edge turn %.1f deg a frame)' % (nm, turn_e))
+    # a snap is a sudden change in how fast the foot turns (a spin turns it fast but steadily)
+    step = max(float(np.abs(np.diff(np.unwrap(np.radians(v)), n=2))[[k - 1 for k in range(1, len(v) - 1) if k not in near]].max()) for v in yaws.values())
+    ok(np.degrees(step) < 12, '%s: feet turn smoothly (largest change of turning speed %.1f deg a frame per frame)' % (nm, np.degrees(step)))
+
+# 8. one direct check per safeguard
+# 'fall' leaves the previous key at the speed it already has (a spin running into a sweep keeps turning)
+vt = passes.VecTrack([0.0, 1.0, 2.0], np.array([[0.0], [1.0], [2.0]]), ['smooth', 'smooth', 'fall'])
+sl_in = (vt.at(1.0)[0] - vt.at(0.99)[0]) / 0.01; sl_out = (vt.at(1.01)[0] - vt.at(1.0)[0]) / 0.01
+ok(abs(sl_in - sl_out) < 0.05 * abs(sl_in), "'fall' keeps the incoming speed (%.2f in, %.2f out)" % (sl_in, sl_out))
+# a blade swung exactly through vertical keeps its edge (no flip where 'up' cannot say which way the edge faces)
+vert = {'format': 'pza.move.spec', 'name': 'vert', 'length_s': 1.0, 'weapon': {'dom': 'R'}, 'stance_L': [[0, 1]], 'stance_R': [[0, 1]],
+        'beats': [{'t': 0.0, 'grip': '1h_R', 'hand_rel': {'R': [-0.15, 0.55, 0.25]}, 'dir': [0, 0, 1]},
+                  {'t': 1.0, 'dir': [0, 0, -1]}]}
+clip, tel = passes.synthesize(drv, vert, smooth_iters=0)
+te = max(float(np.degrees(np.arccos(np.clip(drv.socket_axes('R', clip.world[k - 1])[1] @ drv.socket_axes('R', clip.world[k])[1], -1, 1)))) for k in range(1, len(clip.world)))
+ok(te < 30, 'a blade swung through vertical keeps its edge (largest edge turn %.1f deg a frame)' % te)
+# the sheet reader: a hard stop at the TOP of a fast raise is a windup, not a hit
+raise_ = {'format': 'pza.move.spec', 'name': 'raise', 'length_s': 1.4, 'weapon': {'dom': 'R'}, 'stance_L': [[0, 1.4]], 'stance_R': [[0, 1.4]],
+          'beats': [{'t': 0.0, 'grip': '2h', 'hand_rel': {'R': [-0.05, 0.1, 0.3], 'L': [0, 0.05, 0.25]}, 'dir': [0, 0.3, 1]},
+                    {'t': 0.35, 'tag': 'impact', 'ease': 'fall', 'hand_rel': {'R': [-0.05, 0.9, 0.05], 'L': [0, 0.8, 0.05]}, 'dir': [0, 0.5, -1]},
+                    {'t': 1.4}]}
+clip, tel = passes.synthesize(drv, raise_)
+g = os.path.join(d, 'raise.glb'); gltf.write_glb(g, m, [clip], tails=rm.get('tails'))
+tags = [(b['t'], b['tag']) for b in analyze.analyze(g)['beats']]
+ok(not any(tg == 'impact' for t_, tg in tags) and any(tg == 'windup' for t_, tg in tags), 'a hard stop at the top of a raise reads as a windup (%s)' % tags)
+# the sheet reader: the weapon changes hands when the other hand is clearly the one working
+swap = {'format': 'pza.move.spec', 'name': 'swap', 'length_s': 2.4, 'weapon': {'dom': 'R'}, 'stance_L': [[0, 2.4]], 'stance_R': [[0, 2.4]],
+        'beats': [{'t': 0.0, 'grip': '1h_R', 'hand_rel': {'R': [-0.3, 0.1, 0.1], 'L': [0.22, -0.05, 0.05]}, 'dir': [0, 0, 1]},
+                  {'t': 0.5, 'grip': '1h_R', 'hand_rel': {'R': [0.15, 0.4, 0.45]}},
+                  {'t': 1.0, 'grip': '1h_R', 'hand_rel': {'R': [-0.3, 0.1, 0.1]}},
+                  {'t': 1.6, 'grip': '1h_L', 'hand_rel': {'L': [-0.1, 0.4, 0.45], 'R': [-0.22, -0.05, 0.05]}},
+                  {'t': 2.4, 'grip': '1h_L', 'hand_rel': {'L': [0.3, 0.1, 0.1]}}]}
+clip, tel = passes.synthesize(drv, swap)
+g = os.path.join(d, 'swap.glb'); gltf.write_glb(g, m, [clip], tails=rm.get('tails'))
+gr = [b['grip'] for b in analyze.analyze(g)['beats']]
+ok('1h_R' in gr and '1h_L' in gr and gr.index('1h_R') < len(gr) - 1 - gr[::-1].index('1h_L'), 'the sheet reader follows the weapon from the right hand to the left (%s)' % gr)
+# an arm reaching across the chest turns its elbow round the torso instead of through it
+drv.reset(); q, t, s, W = drv.pose({'weapon': {'dom': 'R', 'grip': '1h', 'hand_pos': (0.25, 1.3, 0.08), 'dir': (1, 0, 0.3)}})
+tor = drv.torso(W); ec = min(drv._arm_clear(drv.rig.chain_points(ch, W), tor) for e_, ch in drv.arms if e_['side'] == 'R')
+ok(ec >= 0.98 and drv.arm_swivels > 0, 'a right hand reaching across the chest goes round the torso (ellipse value %.3f, %d elbow turns)' % (ec, drv.arm_swivels))
+# a stepping foot lifts off and lands with no vertical speed (no stamp)
+sp_k, clip_k, tel_k = res['katana_combo_3hit']
+clip_k, tel_k = passes.synthesize(drv, sp_k)
+fy = np.array([drv.rig.chain_points(ch, w)[-1][1] for w in clip_k.world for e_, ch in drv.legs if e_['side'] == 'L'])
+vy = np.diff(fy) * 30
+land = [int(round(a * 30)) for a, b in sp_k['stance_L'][1:]]
+worst_v = max(abs(float(vy[k - 1])) for k in land)
+ok(worst_v < 0.25, 'a stepping foot lands softly (vertical speed into the plant at most %.2f m/s)' % worst_v)
 print('\n%d failed' % len(fails) if fails else '\nall passed')
 sys.exit(1 if fails else 0)
