@@ -107,10 +107,11 @@ def make_quadruped():
     return _stick(QUAD, QUAD_ENDS, 'test_quadruped')
 
 
-def make_biped(tpose=False, toe_r=0.15, toe_l=0.15):
+def make_biped(tpose=False, toe_r=0.15, toe_l=0.15, props=False):
     """A stick person rigged like Kenshi's characters (3ds Max Biped names, Bip01 ...): tube per bone, skinned rigidly.
     tpose: arms straight out to the sides (as Meshy / Mixamo export them) instead of hanging; toe_l / toe_r: how far each
-    toe sits ahead of its ankle (a lopsided model's feet differ)."""
+    toe sits ahead of its ankle (a lopsided model's feet differ). props: held-item sockets the Kenshi way (Bip01 Prop1
+    under the LEFT hand, Prop2 under the RIGHT hand, a few cm off the palm, no skin) plus a finger bone per hand."""
     from motionlab.model import Skeleton
     J = {  # name: (parent, world position)
         'Bip01': (None, (0, 1.0, 0)), 'Bip01 Pelvis': ('Bip01', (0, 1.0, 0)),
@@ -135,7 +136,22 @@ def make_biped(tpose=False, toe_r=0.15, toe_l=0.15):
             J['Bip01 %s Forearm' % sd] = ('Bip01 %s UpperArm' % sd, (sg * 0.48, 1.5, 0))
             J['Bip01 %s Hand' % sd] = ('Bip01 %s Forearm' % sd, (sg * 0.76, 1.5, 0.02))
             ends['Bip01 %s Hand' % sd] = (sg * 0.88, 1.5, 0.03)
-    return _stick(J, ends, 'test_biped')
+    if props:
+        for sg, sd, pn in ((1, 'L', 'Prop1'), (-1, 'R', 'Prop2')):
+            hx, hy, hz = J['Bip01 %s Hand' % sd][1]; tx, ty, tz = ends['Bip01 %s Hand' % sd]
+            J['Bip01 %s Finger0' % sd] = ('Bip01 %s Hand' % sd, (hx + 0.6 * (tx - hx), hy + 0.6 * (ty - hy), hz + 0.6 * (tz - hz)))
+            ends['Bip01 %s Finger0' % sd] = (tx, ty, tz)
+            J['Bip01 %s' % pn] = ('Bip01 %s Hand' % sd, (hx + 0.5 * (tx - hx) - sg * 0.02, hy + 0.5 * (ty - hy), hz + 0.5 * (tz - hz)))
+    m = _stick(J, ends, 'test_biped')
+    if props:                                    # turned like Kenshi's Prop2 at rest: local +Y down the hanging hand
+        from motionlab import mathx as mx
+        sk = m.skeleton; W = sk.world_rest()
+        for pn in ('Prop1', 'Prop2'):
+            i = sk.index('Bip01 %s' % pn); par = sk.parents[i]
+            Rw = np.column_stack([[0, 0, -1.0], [0, -1.0, 0], [-1.0, 0, 0]])         # columns: its x, y, z in world
+            Rp = W[par][:3, :3] / np.linalg.norm(W[par][:3, :3], axis=0)
+            sk.rest_q[i] = mx.m3_to_q(Rp.T @ Rw)
+    return m
 
 
 def _stick(J, ends, name):

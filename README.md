@@ -160,6 +160,69 @@ python -m motionlab info "My Creature.glb"
 
 Auto-rigging supports `--plan insect|quadruped|biped|crab|bird|auto`.
 
+### Combat moves from an animation sheet (new after 0.3.0, not in a release yet)
+
+A combat move is written as a short **animation sheet** (`.move.json`): 6-12 beats (moments), each with the body's
+state then (pelvis place and turn, chest, head, both hands, both feet, the blade's direction, one- or two-handed grip),
+the times each foot is planted, and the plane each strike swings in. Units are pelvis heights and degrees, so one sheet
+fits any person. A beat that leaves a field out keeps the previous beat's. Two starter sheets ship in
+`motionlab/data/specs/`: `overhead_slam` (one-handed carry, two-handed overhead windup, lunge into a downward slam, up to
+a middle guard) and `katana_combo_3hit` (low guard, draw slash, overhead diagonal chop, a full 360-degree spin into a
+sweep, recovery).
+
+```bash
+python -m motionlab synthesize <body.glb | body.mesh> --spec motionlab/data/specs/katana_combo_3hit.move.json -o out/katana.glb --gif out/katana.gif
+```
+
+The sheet becomes a clip in four passes (`motionlab/passes.py`):
+
+1. monotone cubics through the beats (no overshoot), the blade direction turning on the sphere between beats, feet
+   locked for each planted stretch, stepping feet carried round with a turning body and lifting off and landing at
+   rest; a planted foot keeps its heading until the body turns 35 degrees past it, then pivots;
+2. swing arcs on a circle in each strike's plane with minimum-jerk timing (an arc with `"timing": "strike"` keeps its
+   speed into a hit instead), and overlap: the pelvis leads, then the spine, the weapon, the head;
+3. knees and body kept above the floor; hands, arms and blade kept out of the body: a hand target inside the torso is
+   moved out, an elbow turns round the torso (planned ahead over the neighbouring frames, so it never snaps), and an
+   arm that still crosses the chest moves both hands forward; the blade stays out of the torso and head;
+4. smoothing in quaternion log-space and position space with hit frames masked out (every channel holds there, so
+   the stop after a hit stays sharp), each round re-posed through the full solver, keeping the best round.
+
+Each beat's grip says which hand holds the weapon (`1h_R`, `1h_L`, or `2h` with the off-hand on the hilt). Kenshi
+draws a held weapon on `Bip01 Prop2` (the right hand) along its local +Y, edge along +Z: the right hand holds through
+that socket the same way. Kenshi's `Prop1` hangs off the left hand but sits at, and moves with, the right hand, so the
+left hand holds with its own bone. Because the base game always draws the weapon in the right hand, a left-handed sheet
+shows the sword in the other hand: `--mirror` (on `analyze` and `synthesize`, or `passes.mirror_spec`) flips a sheet
+left to right, and synthesis warns when a sheet puts the weapon in the left hand. The blade's edge is carried from frame to
+frame, so it never flips as the blade passes vertical, and an overhead hand lifts the clavicle. `<out>.telemetry.json` says how it went: hit times, pelvis jerk before / after smoothing, how sharp the hits
+stop, the off-hand's distance from the hilt, the blade's closest pass to the body, planted-foot drift.
+
+**Write a sheet from a clip** (Mixamo, Rigify, SMPL / BlendCap, Rokoko / QuickMagic / DeepMotion names, or Kenshi's own
+`Bip01`):
+
+```bash
+python -m motionlab analyze reference.glb -o out/reference.move.json
+```
+
+A clip that carries a weapon bone (Kenshi's own `Bip01 Prop2`, or a bone named weapon / sword / blade next to a hand)
+gives the sheet the real blade: its direction, its grip point and which hand holds it. The sheet faces the way the
+skeleton's root faces at the start, so a move that opens in a turned stance keeps that turn in the pelvis. Kenshi's own
+sword clips read and rebuild this way (for example its heavy swing: the rebuilt blade tip stays within about 0.2 m of
+the original's on median, from a sheet holding under 2% of the clip's numbers).
+
+It finds the beats (hand speed peaks, hard stops = impacts, the top of a windup, pelvis dips and rises, turns: a
+spin's yaw stays unwrapped past 360), the planted stretches, each beat's grip from how far apart the hands are, and the
+strike planes. `motionlab/reference.py` reads the same rigs (`reference.roles()` picks the rig by its bone names). A shaky video capture is
+smoothed only to find these. The sheet holds numbers at a dozen moments, never a frame-by-frame curve; edit it by hand
+and synthesize it like the starter sheets.
+
+**Into Kenshi:** export the synthesized `.glb` with `python -m motionlab.kenshi_export` as for any clip;
+`kenshi_export.combat_contract(sheet, info)` gives the game side the hit times, the length and whether the record
+relocates the character.
+
+**Studio:** `python -m motionlab studio <body> --clips jump_up --spec my.move.json -o out/studio` now grades one-shot
+clips and combat sheets too, and `--audit reference.glb` reads a reference into a sheet, makes the move from that sheet and
+reports how few numbers the sheet holds and how often the result sits on the reference's own pose.
+
 A Kenshi model straight from the game files (rig kept; `--own-rig no` forces the auto-rig):
 
 ```bash
@@ -332,6 +395,14 @@ python tests/fuzz/fuzz_curves.py 150
 
 ```bash
 python tests/test_animals.py
+```
+
+```bash
+python tests/test_combat_passes.py
+```
+
+```bash
+python tests/fuzz/fuzz_movespec.py 200
 ```
 
 ```bash
