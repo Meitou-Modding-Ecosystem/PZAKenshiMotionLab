@@ -423,7 +423,7 @@ class Driver:
     def _placed_arms(self, spec, W):
         """Sides whose hand the arm solver will place this frame: a reference clip's hands, and hands put down that
         are within reach of their shoulder (a hand out of reach lets go and keeps its swing pose)."""
-        out = set(spec.get('hands_rel', {}))
+        out = set(spec.get('hands_rel', {})) | set(spec.get('free_hands') or {})
         wp = spec.get('weapon')
         if wp:                                                    # hands on a weapon: its own solver places them
             dom = wp.get('dom', 'R'); out.add(dom)
@@ -644,6 +644,10 @@ class Driver:
             pts = leg_ik(pts0, np.asarray(tgt, float), self.up, bend=bend)
             r.aim_chain(ch, pts, q, t, s, W)
         if spec.get('weapon') and self.weapon_rig: self._solve_weapon(spec['weapon'], spec, q, t, s, W)
+        for sd, tg in (spec.get('free_hands') or {}).items():   # empty hands placed by the full arm solver: the
+            if sd in self.weapon_rig:                           # shoulder lifts, the elbow goes round the torso, a
+                self._arm_to(sd, np.asarray(tg, float), None, 0.0, spec, q, t, s, W, holds=False)   # target out of reach is
+                                                                # reached for (never let go)
         return q, t, s, W
 
     # ---------------------------------------------------------------- weapons
@@ -679,7 +683,7 @@ class Driver:
         self._arm_to(dom, hp, d, roll, spec, q, t, s, W)
         op = wp.get('off_pos')                                    # the free hand's own place (else where it is)
         if not two:
-            if op is not None and off in self.weapon_rig: self._arm_to(off, np.asarray(op, float), None, 0.0, spec, q, t, s, W)
+            if op is not None and off in self.weapon_rig: self._arm_to(off, np.asarray(op, float), None, 0.0, spec, q, t, s, W, holds=False)
             return
         grip = self.socket_pos(dom, W)
         hilt = grip - sep * d
@@ -778,7 +782,8 @@ class Driver:
         Ep = S + mx.q_rotate(mx.q_axis_angle(u, np.radians(phi)), E - S)
         return np.array([S, Ep, Wr]), phi
 
-    def _arm_to(self, side, target, d, roll, spec, q, t, s, W):
+    def _arm_to(self, side, target, d, roll, spec, q, t, s, W, holds=True):
+        """Reach `target` with that hand: its weapon socket when it holds something (holds), else the hand itself."""
         r = self.rig; wr = self.weapon_rig[side]
         e, ch = next((e, ch) for e, ch in self.arms if e['side'] == side)
         sg = 1.0 if side == 'L' else -1.0
@@ -802,7 +807,7 @@ class Driver:
         bend = mx.norm(ELBOW_WEAPON[0] * out + ELBOW_WEAPON[1] * sg * sx + ELBOW_WEAPON[2] * ax)
         for _ in range(2):                                        # (b) reach, then turn the hand; the socket sits a
             pts0 = r.chain_points(ch, W)                          # little off the hand, so once more with its offset
-            offv = self.socket_pos(side, W) - W[wr['hand']][:3, 3]
+            offv = (self.socket_pos(side, W) - W[wr['hand']][:3, 3]) if holds else np.zeros(3)
             goal = np.asarray(target, float) - offv
             v = goal - pts0[0]; n = float(np.linalg.norm(v))
             if n > 0.99 * wr['reach']: goal = pts0[0] + v / n * 0.99 * wr['reach']
