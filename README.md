@@ -196,6 +196,11 @@ left to right, and synthesis warns when a sheet puts the weapon in the left hand
 frame, so it never flips as the blade passes vertical, and an overhead hand lifts the clavicle. `<out>.telemetry.json` says how it went: hit times, pelvis jerk before / after smoothing, how sharp the hits
 stop, the off-hand's distance from the hilt, the blade's closest pass to the body, planted-foot drift.
 
+Moves that leave the ground work too (leaps, falls, flights): once a foot has no plant ahead, it rides with the body
+at leg's length, turning with it, and settles into a hanging place; empty hands (grip `none`) are placed by the same arm
+solver as a weapon hand, so they reach for their place instead of letting go. The base game only moves a character
+along the ground, so a clip that rises plays in place there; a mod that flies the character uses it as it is.
+
 **Write a sheet from a clip** (Mixamo, Rigify, SMPL / BlendCap, Rokoko / QuickMagic / DeepMotion names, or Kenshi's own
 `Bip01`):
 
