@@ -342,5 +342,31 @@ c_t.tracks[pb]['r'] = np.array([mx.q_mul(qy, r_) for r_ in c_t.tracks[pb]['r']])
 g = os.path.join(d, 'stance.glb'); gltf.write_glb(g, m, [c_t], tails=rm.get('tails'))
 y0 = analyze.analyze(g)['beats'][0]['pelvis']['rot_deg'][1]
 ok(abs(y0 - 40) < 6, 'a stance with the hips turned 40 deg from the root keeps that turn in the sheet (start yaw %.1f)' % y0)
+# a flight (no weapon): after lift-off the feet ride with the body at leg's length, the empty hands are placed by the
+# full arm solver (never let go), and they reach where the sheet puts them
+fly = {'format': 'pza.move.spec', 'name': 'fly', 'length_s': 3.0, 'weapon': {'dom': 'R'}, 'stance_L': [[0, 0.8]], 'stance_R': [[0, 0.8]],
+       'beats': [{'t': 0.0, 'grip': 'none', 'hand_rel': {'L': [0.2, -0.05, 0.05], 'R': [-0.2, -0.05, 0.05]}},
+                 {'t': 0.8, 'pelvis': {'pos': [0, 0.85, 0.05], 'rot_deg': [20, 0, 0]}},
+                 {'t': 1.6, 'pelvis': {'pos': [0, 1.6, 1.0], 'rot_deg': [85, 0, 0]}, 'hand_rel': {'L': [0.12, 0.1, 1.0], 'R': [-0.12, 0.1, 1.0]}},
+                 {'t': 3.0, 'pelvis': {'pos': [0, 1.7, 3.0], 'rot_deg': [85, 0, 10]}, 'hand_rel': {'L': [0.6, 0.05, 0.45], 'R': [-0.6, 0.05, 0.45]}}]}
+clip, tel = passes.synthesize(drv, fly)
+pe = drv.rig.b('Bip01'); legs = {e['side']: ch for e, ch in drv.legs}
+gap = []
+for k in range(int(1.4 * 30), len(clip.world)):
+    Wk = clip.world[k]
+    for sd, ch in legs.items():
+        pts = drv.rig.chain_points(ch, Wk); gap.append(float(np.linalg.norm(pts[-1] - pts[0])) / float(drv.leg_lens[[e['name'] for e, c in drv.legs if e['side'] == sd][0]]))
+reach_ok = []
+for k in (int(1.6 * 30), len(clip.world) - 1):
+    Wk = clip.world[k]; sp_ = clip.frame_specs[k]
+    for sd in 'LR':
+        sh = drv.rig.chain_points([c for e, c in drv.arms if e['side'] == sd][0], Wk)
+        tg = np.asarray(sp_['free_hands'][sd]); hand = sh[-1]
+        if np.linalg.norm(tg - sh[0]) < 0.95 * drv.weapon_rig[sd]['reach']: reach_ok.append(float(np.linalg.norm(hand - tg)))
+ok(tel['counters']['hand_releases'] == 0 and min(gap) > 0.9 and max(gap) < 1.01 and reach_ok and max(reach_ok) < 0.05,
+   'a flight: feet hang at leg length (%.2f-%.2f of the leg), no hand let go, hands within %.3f m of their places' % (min(gap), max(gap), max(reach_ok) if reach_ok else -1))
+P = np.asarray(clip.world)[:, :, :3, 3]; acc = np.linalg.norm(P[2:] - 2 * P[1:-1] + P[:-2], axis=2) * 900
+body_b = [i for i, n_ in enumerate(drv.rig.names) if not any(x in n_ for x in ('Prop', 'Finger'))]
+ok(float(acc[:, body_b].max()) < 150, 'a flight has no joint jolts (worst %.0f m/s^2)' % float(acc[:, body_b].max()))
 print('\n%d failed' % len(fails) if fails else '\nall passed')
 sys.exit(1 if fails else 0)
