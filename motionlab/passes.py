@@ -37,6 +37,7 @@ PASS3_TRIES = 8                # pass 3 re-poses a frame at most this many times
 ARM_CLEAR = 0.98
 SWIVEL_STEP = 8.0              # an elbow's turn round the torso changes at most this many degrees a frame               # an arm counts as out of the torso at this ellipse value (1 = touching)
 FOOT_TWIST = 35.0              # degrees the body may turn over a planted foot before the foot pivots with it
+AIR_SETTLE = 0.4               # seconds an airborne foot takes to settle into its hanging place (or onto a landing)
 SWING_LIFT = 0.07              # a stepping foot's highest lift, pelvis heights
 CONVERGE = 0.02                # pass 4 stops when the pelvis jerk and hip speed change improve less than this
 VEC = (('pel', 3), ('rot', 3), ('chest', 3), ('head', 3), ('hand_L', 3), ('hand_R', 3), ('foot_L', 3), ('foot_R', 3),
@@ -299,6 +300,8 @@ class _Body:
         self.leg = {e['side']: e for e, c in drv.legs if e['side'] in 'LR'}
         if set(self.leg) != {'L', 'R'}: raise SpecError('need a left and a right leg')
         self.ankle = {sd: float(drv.rest_tip[e['name']][1]) for sd, e in self.leg.items()}
+        # where a foot hangs in the air, from the pelvis in the body's own frame: the rest leg, a touch bent
+        self.hang = {sd: (np.asarray(drv.rest_tip[e['name']], float) - self.P0) * 0.97 for sd, e in self.leg.items()}
         self.head = r.b(drv.map['head'])
         nk = drv.map.get('neck'); self.neck = r.idx.get(nk) if nk in r.idx else None
 
@@ -382,7 +385,7 @@ def _frames(body, spec, fps):
             if sd == dom:
                 F['dir'] = ry(yaw_w) @ arc_dir(beats[k - 1]['dir'], beats[k]['dir'], a_['plane_normal'], a_['sweep_deg'], s_, pb - pa)
         # feet: locked through a stance; between two locks carried in the pelvis's turning frame, lifted mid-swing
-        F['feet'], F['stance'], F['foot_yaw'] = {}, set(), {}
+        F['feet'], F['stance'], F['foot_yaw'], F['foot_full'] = {}, set(), {}, {}
         pel0 = pelvis_at(v0); yaw0 = float(v0[sl['rot']][1])
         for sd in 'LR':
             nm = body.leg[sd]['name']; lk = locks[sd]
@@ -401,11 +404,25 @@ def _frames(body, spec, fps):
                     r_ = np.sin(np.pi * u) ** 2                           # along the plain path, at rest at both ends
                     p = turning * r_ + straight * (1 - r_)
                     p[1] = body.ankle[sd] + SWING_LIFT * H * np.sin(np.pi * u) ** 2   # lifts and lands at rest
-                elif prv:                                      # stepped off and never put down: follow the sheet
-                    p = foot_world(v0, sd); p[1] = max(p[1], body.ankle[sd])
-                elif nxt:                                      # not down yet: hang where it will land
-                    p = foot_world(v0, sd); p[1] = max(p[1], body.ankle[sd])
-                else: p = foot_world(v0, sd)
+                else:
+                    # in the air with no plant ahead (a flight, a fall, a clip that ends airborne) or none behind: the
+                    # foot rides WITH the body, in the pelvis's full turn (pitch and roll too), easing over AIR_SETTLE s
+                    # from where it left the ground to its hanging place (the rest leg, a touch bent); a foot that will
+                    # land eases from hanging onto its plant in the AIR_SETTLE s before it
+                    Rb = mx.q_to_m3(q_body(v0[sl['rot']]))
+                    hang = pel0 + Rb @ body.hang[sd]
+                    if prv:
+                        te, pa = prv[-1]; ve = ch(te)
+                        rel0 = mx.q_to_m3(q_body(ve[sl['rot']])).T @ (pa - pelvis_at(ve))
+                        w = smoothstep((t - te) / AIR_SETTLE)
+                        p = pel0 + Rb @ (rel0 * (1 - w) + body.hang[sd] * w)
+                    else:
+                        p = hang
+                    if nxt and not prv:
+                        tsn, pb = nxt[0]; w = smoothstep((t - (tsn - AIR_SETTLE)) / AIR_SETTLE)
+                        p = p * (1 - w) + pb * w
+                    p[1] = max(p[1], body.ankle[sd])
+                    F['foot_full'][nm] = smoothstep((t - prv[-1][0]) / AIR_SETTLE) if prv else (1.0 - (smoothstep((t - (nxt[0][0] - AIR_SETTLE)) / AIR_SETTLE) if nxt else 0.0))
                 F['feet'][nm] = p
             # a planted foot keeps its own heading until the body has turned more than FOOT_TWIST away from it, then
             # pivots with it (a spin turns on the ball of the foot); a lifted foot faces where the body faces
@@ -434,13 +451,15 @@ def _driver_spec(body, spec, F):
     H = body.H; wp = spec['weapon']; dom = F['dom']; off = 'L' if dom == 'R' else 'R'
     feet = dict(F['feet']); feet['_stance'] = set(F['stance'])
     sp = {'root_offset': tuple(F['pel'] - body.P0), 'root_rot': F['rot'], 'body_rot': F['chest'], 'head_rot': F['head'],
-          'feet': feet, 'foot_delta': {nm: mx.q_axis_angle([0, 1, 0], np.radians(y)) for nm, y in F['foot_yaw'].items()},
+          'feet': feet, 'foot_delta': {nm: mx.q_slerp(mx.q_axis_angle([0, 1, 0], np.radians(y)), F['rot'], F['foot_full'].get(nm, 0.0))
+                                       for nm, y in F['foot_yaw'].items()},    # an airborne foot turns with the body
           'knee_floor': 0.035 * H, 'body_floor': 0.03 * H,
           'weapon': {'dom': dom, 'grip_w': F['two'], 'hand_pos': F['hand'][dom].copy(), 'dir': F['dir'].copy(),
                      'roll_deg': F['roll'], 'grip_sep': wp['grip_sep'] * H,
                      'off_pos': F['hand'][off].copy()}}                  # the free hand's place (the hilt pulls it by grip_w)
-    if not F['armed']:                                                     # 'none': both hands free, no weapon
-        sp.pop('weapon'); sp['hands'] = {sd: F['hand'][sd].copy() for sd in 'LR'}
+    if not F['armed']:                                                     # 'none': both hands free, no weapon:
+        sp.pop('weapon'); sp['free_hands'] = {sd: F['hand'][sd].copy() for sd in 'LR'}   # the full arm solver places
+                                                                                          # them (reach, shoulder, torso)
     return sp
 
 
